@@ -76,6 +76,9 @@ MODEL_YAMLS = {
 UNTRAINED_YAMLS = {
     "eodt_vitb": CONFIGS / "eodt" / "eodt_vitb_576_l2-3_selection.yaml",
     "eodt_vitl": CONFIGS / "eodt" / "eodt_vitl_576_l2-4_selection.yaml",
+    "baseline_vitl_maxdec": CONFIGS / "baseline" / "baseline_vitl_576_maxdec_lrcd1.yaml",
+    "baseline_vitl_2xldec": CONFIGS / "baseline" / "baseline_vitl_576_2xldec_lrcd1.yaml",
+    "baseline_vitb_2xldec": CONFIGS / "baseline" / "baseline_vitb_576_2xldec.yaml",
     "rfdetr_table7_xl": CONFIGS / "baseline" / "rfdetr_table7_xl.yaml",
     "rfdetr_table7_2xl": CONFIGS / "baseline" / "rfdetr_table7_2xl.yaml",
     "rfdetr_table7_max": CONFIGS / "baseline" / "rfdetr_table7_max.yaml",

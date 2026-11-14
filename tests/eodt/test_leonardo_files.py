@@ -5,9 +5,9 @@
 
 The jobs run only on Leonardo; on the PC these tests check that:
 - the YAML files of the test jobs and of the overfits on Leonardo, which verify the infrastructure of step 6 on the
-  two models of step 10 (EoDT selection and baseline_medium_win) and measure the upper bound of step 11 (3) before
-  its run, differ from the YAML they copy only in the keys of their role, so that the recipe they test is the real
-  one;
+  two models of step 10 (EoDT selection and baseline_medium_win) and measure the upper bound of step 11 (3) and the
+  models on ViT-L before their run, differ from the YAML they copy only in the keys of their role, so that the recipe
+  they test is the real one;
 - every W&B run, of EoDT and of the baseline, is named after its YAML file, the WANDB_RUN_ID that
   ``scripts/leonardo/train.sh`` sets;
 - ``train.sh`` and ``overfit.sh`` take the YAML file as argument, the files named in their usage comments exist, and
@@ -90,6 +90,21 @@ def _overfit_on_leonardo(run: str) -> dict[str, Any]:
             "baseline/rfdetr_table7_max_upperbound_testjob.yaml",
             _test_job,
         ),
+        (
+            "eodt/eodt_vitl_576_l2-4_selection_lrcd1.yaml",
+            "eodt/eodt_vitl_576_l2-4_selection_lrcd1_testjob.yaml",
+            _test_job,
+        ),
+        (
+            "baseline/baseline_vitl_576_maxdec_lrcd1.yaml",
+            "baseline/baseline_vitl_576_maxdec_lrcd1_testjob.yaml",
+            _test_job,
+        ),
+        (
+            "baseline/baseline_vitl_576_2xldec_lrcd1.yaml",
+            "baseline/baseline_vitl_576_2xldec_lrcd1_testjob.yaml",
+            _test_job,
+        ),
     ],
     ids=[
         "learned_testjob",
@@ -100,6 +115,9 @@ def _overfit_on_leonardo(run: str) -> dict[str, Any]:
         "baseline_medium_win_overfit_leonardo",
         "upperbound_2xl_testjob",
         "upperbound_max_testjob",
+        "eodt_vitl_testjob",
+        "baseline_vitl_maxdec_testjob",
+        "baseline_vitl_2xldec_testjob",
     ],
 )
 def test_derived_yaml_changes_only_listed_keys(
@@ -184,7 +202,8 @@ def test_benchmark_job() -> None:
 
     EoDT and the three rings of the baseline from their YAML files, every published checkpoint of RF-DETR, whose
     weights prepare_offline.sh downloads into RF_HOME with their MD5, and the models without trained weights: EoDT on
-    ViT-B and ViT-L and the architectures of RF-DETR's Table 7.
+    ViT-B and ViT-L, the baselines on ViT-L (decoders of the Max and of the 2XL) and on ViT-B (decoder of the 2XL),
+    and the architectures of RF-DETR's Table 7.
     """
     script = (ROOT / "scripts" / "leonardo" / "benchmark.sh").read_text(encoding="utf-8")
     models = re.search(r'MODELS="\n(?P<paths>.*?)\n"', script, flags=re.DOTALL)
@@ -203,6 +222,9 @@ def test_benchmark_job() -> None:
     assert {Path(path).name for path in untrained["paths"].split()} == {
         "eodt_vitb_576_l2-3_selection.yaml",
         "eodt_vitl_576_l2-4_selection.yaml",
+        "baseline_vitl_576_maxdec_lrcd1.yaml",
+        "baseline_vitl_576_2xldec_lrcd1.yaml",
+        "baseline_vitb_576_2xldec.yaml",
         *(f"rfdetr_table7_{size}.yaml" for size in ("xl", "2xl", "max")),
     }
     for path in paths + untrained["paths"].split():
