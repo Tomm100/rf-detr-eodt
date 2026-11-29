@@ -1,0 +1,15 @@
+# Local check of configs/eval/rfdetr_medium_val2017.yaml on coco_mini (20 val2017 images), on the PC: the published
+# Medium only (rf-detr-medium.pth already in ~/.roboflow/models), in fp32, because the GTX 1650 has no native bf16.
+# On 20 images the numbers say nothing about the 54.7 of the paper: the run checks weights, class ids and protocols.
+
+run_yaml: configs/baseline/baseline_medium_win_lrcd1.yaml
+dataset_dir: C:/dev/tesi/data/coco_mini
+devices: 1
+num_workers: 0  # on Windows every worker process imports the whole package again
+official_max_dets: [100, 500]
+models:
+  - name: rfdetr_medium
+    published: medium
+    experiment_yaml: null
+    checkpoint: null
+    precisions: [fp32]

@@ -16,6 +16,8 @@ The jobs run only on Leonardo; on the PC these tests check that:
   (Hugging Face), and its Python code downloads them and then loads them without internet;
 - ``benchmark.sh`` (step 13) measures EoDT, the rings of the baseline and RF-DETR's published checkpoints with the
   A100 protocol on a reserved node, and ``prepare_offline.sh`` downloads those checkpoints;
+- ``eval_published.sh`` evaluates the published Medium and the trained baseline in the debug queue, on one GPU and
+  within 30 minutes, with a YAML file of ``configs/eval/`` whose checkpoint ``prepare_offline.sh`` downloads;
 - the shell scripts have Unix line endings.
 """
 
@@ -235,6 +237,31 @@ def test_benchmark_job() -> None:
     assert "export RF_HOME=$WORK_DIR/rfdetr_cache" in env
 
 
+def test_eval_published_job() -> None:
+    """eval_published.sh runs in the debug queue (1 GPU, at most 30 minutes) on configs/eval/rfdetr_medium_val2017.yaml.
+
+    The published Medium comes from RF_HOME, where prepare_offline.sh downloads every published checkpoint; the
+    trained baseline from the output_dir of its run.
+    """
+    script = (ROOT / "scripts" / "leonardo" / "eval_published.sh").read_text(encoding="utf-8")
+    time = re.search(r"#SBATCH --time=(\d+):(\d+):(\d+)", script)
+    config = re.search(r"CONFIG=(\S+)", script)
+
+    assert "#SBATCH --qos=boost_qos_dbg" in script and "#SBATCH --gres=gpu:1" in script
+    assert "#SBATCH --nodes=1" in script and "#SBATCH --cpus-per-task=8" in script
+    assert time is not None and int(time[1]) * 60 + int(time[2]) <= 30
+    assert config is not None and config[1] == "configs/eval/rfdetr_medium_val2017.yaml"
+    assert "srun python scripts/eodt/evaluate_published.py $CONFIG" in script
+    content = yaml.safe_load((ROOT / config[1]).read_text(encoding="utf-8"))
+    assert content["devices"] == 1 and content["num_workers"] <= 7  # one of the 8 cores for the main process
+    assert "medium" in PUBLISHED and {model["published"] for model in content["models"]} >= {"medium"}
+    prepare = (ROOT / "scripts" / "leonardo" / "prepare_offline.sh").read_text(encoding="utf-8")
+    assert "for name in PUBLISHED:" in prepare
+    for model in content["models"]:
+        if model["checkpoint"] is not None:
+            assert model["checkpoint"].startswith(f"{RUNS}/{Path(model['experiment_yaml']).stem}/")
+
+
 def test_scripts_have_unix_line_endings() -> None:
     """The scripts for Leonardo keep Unix line endings even when written on Windows."""
     scripts = sorted((ROOT / "scripts" / "leonardo").glob("*.sh"))
@@ -242,6 +269,7 @@ def test_scripts_have_unix_line_endings() -> None:
     assert {script.name for script in scripts} == {
         "benchmark.sh",
         "env.sh",
+        "eval_published.sh",
         "overfit.sh",
         "prepare_offline.sh",
         "train.sh",

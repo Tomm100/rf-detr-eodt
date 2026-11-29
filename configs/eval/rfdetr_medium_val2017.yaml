@@ -1,0 +1,27 @@
+# Evaluation without training on COCO val2017 (5000 images), on Leonardo with scripts/leonardo/eval_published.sh:
+# RF-DETR's published Medium (rf-detr-medium.pth) and our trained baseline with the same architecture
+# (baseline_medium_win_lrcd1, 45.4 mAP), before attributing to the training the gap from the 54.7 of the paper.
+# Read by rfdetr.models.eodt.published_eval.load_eval_config: every key is required, an unknown one is an error.
+#
+# Every model goes through the validation of our runs ("ours", COCOEvalCallback with the train_config of run_yaml)
+# and through RF-DETR's CocoEvaluator on the annotation file ("official", crowd regions ignored, sizes from the
+# segmentation areas), on the same predictions.
+
+run_yaml: configs/baseline/baseline_medium_win_lrcd1.yaml  # evaluation settings of our runs: eval_max_dets 100, ...
+dataset_dir: /leonardo_scratch/fast/IscrC_EoDT/coco
+devices: 1  # debug queue, one A100
+num_workers: 7  # as in the runs: one core of the 8 left to the main process
+official_max_dets: [100, 500]  # 100: COCO; 500: RF-DETR's default eval_max_dets
+models:
+  - name: rfdetr_medium
+    published: medium  # PUBLISHED in benchmark.py: dinov2_windowed_small without registers, one group of queries
+    experiment_yaml: null
+    checkpoint: null  # RF-DETR's checkpoint_best_regular.pth (without EMA), from RF_HOME
+    precisions: [bf16, fp32]  # bf16 autocast as in our runs, fp32 as a reference
+  - name: baseline_medium_win_lrcd1
+    published: null
+    experiment_yaml: configs/baseline/baseline_medium_win_lrcd1.yaml
+    # EMA weights at the end of training (BestModelCallback.on_fit_end): the ones evaluated after epoch 12, which
+    # gave the 45.4 of the run; checkpoint_best_ema.pth is the same only if epoch 12 was the best one
+    checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/baseline_medium_win_lrcd1/last_ema.pth
+    precisions: [bf16]  # as in the run

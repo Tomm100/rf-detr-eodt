@@ -127,20 +127,19 @@ def load_checkpoint(model: nn.Module, path: str | Path) -> None:
     model.load_state_dict(_safe_torch_load(path)["model"], strict=True)
 
 
-def build_inference_model(
+def build_model_with_weights(
     *, model_yaml: str | Path | None = None, checkpoint: str | Path | None = None, published: str | None = None
 ) -> tuple[nn.Module, ModelConfig]:
-    """Build a model for the benchmark: weights loaded, eval mode, ``export()`` and no gradients.
+    """Build a model and load its weights, with the forward of training (also used by ``published_eval``).
 
     Args:
         model_yaml: An experiment YAML of ``configs/eodt`` or ``configs/baseline``; only its model is read.
         checkpoint: Trained weights for ``model_yaml``. Without them the model keeps its initialization (pretrained
-            DINOv2): the latency does not depend on the weights.
+            DINOv2).
         published: A key of :data:`PUBLISHED`, instead of ``model_yaml``.
 
     Returns:
-        The model, whose forward maps ``[1, 3, R, R]`` images to ``(boxes, logits)`` of the last block or layer, and
-        its configuration.
+        The model and its configuration.
     """
     if (model_yaml is None) == (published is None):
         raise ValueError("give either model_yaml or published")
@@ -155,6 +154,25 @@ def build_inference_model(
         model = build_model_from_config(model_config)
         if checkpoint is not None:
             load_checkpoint(model, checkpoint)
+    return model, model_config
+
+
+def build_inference_model(
+    *, model_yaml: str | Path | None = None, checkpoint: str | Path | None = None, published: str | None = None
+) -> tuple[nn.Module, ModelConfig]:
+    """Build a model for the benchmark: weights loaded, eval mode, ``export()`` and no gradients.
+
+    Args:
+        model_yaml: As in :func:`build_model_with_weights`. Without ``checkpoint`` the latency is that of the
+            initialization: it does not depend on the weights.
+        checkpoint: As in :func:`build_model_with_weights`.
+        published: As in :func:`build_model_with_weights`.
+
+    Returns:
+        The model, whose forward maps ``[1, 3, R, R]`` images to ``(boxes, logits)`` of the last block or layer, and
+        its configuration.
+    """
+    model, model_config = build_model_with_weights(model_yaml=model_yaml, checkpoint=checkpoint, published=published)
     model.eval()
     model.export()
     model.requires_grad_(False)
