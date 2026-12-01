@@ -9,7 +9,10 @@ The protocol of EODT_SPEC.md §6, the same for every model, as in EoMT (Appendix
   L2 block or decoder layer (``export()``), without the outputs used only by the loss; preprocessing, copy to the
   GPU and ``PostProcess`` are not timed;
 - batch 1, every image of COCO val2017 through the evaluation pipeline (square resize and ImageNet normalization),
-  after a warm-up; ``torch.compile`` and bf16 autocast, measured without them (and recorded) if they fail;
+  after a warm-up; ``torch.compile`` and autocast (bf16 or fp16), measured without them (and recorded) if they fail;
+- the settings of the compiler (cuDNN autotuning, Inductor and Dynamo, CUDA graphs through Inductor) come from the
+  YAML file of the protocol;
+- every forward timed with ``perf_counter`` between two GPU synchronizations and, on the same forward, with CUDA events;
 - MACs counted with PyTorch's ``FlopCounterMode`` on one image, per component of the model.
 
 The settings live in a YAML file of ``configs/benchmark/`` (:class:`BenchmarkConfig`); ``scripts/eodt/benchmark.py``
@@ -25,13 +28,16 @@ import time
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Literal
 
 import torch
+import torch._dynamo.config
+import torch._inductor.config
 import yaml
 from torch import Tensor, nn
+from torch._dynamo.utils import counters
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.data import DataLoader, Subset
 from torch.utils.flop_counter import FlopCounterMode
@@ -63,6 +69,9 @@ PUBLISHED: dict[str, type[ModelConfig]] = {
     "large": RFDETRLargeConfig,
 }
 
+# Precisions of autocast; None is fp32
+AMP_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
+
 # Step 13 (EODT_SPEC.md §9), fixed before the jobs: the mean latencies of two jobs differ by at most 2%
 MAX_LATENCY_DIFF = 0.02
 
@@ -82,11 +91,18 @@ class BenchmarkConfig(BaseConfig):
         num_workers: Worker processes of the image loader.
         warmup_iters: Forward passes after the first call and before the timed ones.
         device: Torch device of the model, e.g. ``"cuda"``.
-        amp_dtype: ``"bf16"`` for bf16 autocast, ``None`` for fp32.
+        amp_dtype: ``"bf16"`` or ``"fp16"`` for autocast in that precision, ``None`` for fp32.
+        inference_mode: ``torch.inference_mode`` instead of ``torch.no_grad`` around the timed forward passes.
+        cudnn_benchmark: Value of ``torch.backends.cudnn.benchmark``: cuDNN tries its algorithms at the first call.
         compile: Whether to ``torch.compile`` the model.
-        compile_mode: Mode of ``torch.compile``; the modes with CUDA graphs are excluded (EODT_SPEC.md §10).
-        compile_backend: ``"inductor"`` (A100) or ``"eager"`` (graph capture only, where triton is missing).
+        compile_mode: Mode of ``torch.compile``. CUDA graphs, if wanted, go through ``inductor``
+            (``triton.cudagraphs``), not through the mode.
+        compile_backend: ``"inductor"`` (GPU), ``"eager"`` (graph capture only, where triton is missing) or
+            ``"cudagraphs"`` (Dynamo's CUDA graphs without Inductor: for the tests on the PC, which has no triton).
         fullgraph: Whether a graph break is an error instead of a hidden slowdown.
+        inductor: Settings passed to ``torch._inductor.config.patch``, e.g. ``{"triton.cudagraphs": True}``; a key
+            that the installed torch does not have is an error.
+        dynamo: Settings passed to ``torch._dynamo.config.patch``, as for ``inductor``.
     """
 
     dataset_dir: str
@@ -94,11 +110,15 @@ class BenchmarkConfig(BaseConfig):
     num_workers: int
     warmup_iters: int
     device: str
-    amp_dtype: Literal["bf16"] | None
+    amp_dtype: Literal["bf16", "fp16"] | None
+    inference_mode: bool
+    cudnn_benchmark: bool
     compile: bool
     compile_mode: Literal["default", "max-autotune-no-cudagraphs"]
-    compile_backend: Literal["inductor", "eager"]
+    compile_backend: Literal["inductor", "eager", "cudagraphs"]
     fullgraph: bool
+    inductor: dict[str, bool | int | float | str]
+    dynamo: dict[str, bool | int | float | str]
 
 
 def load_benchmark_config(path: str | Path) -> BenchmarkConfig:
@@ -271,10 +291,27 @@ def _synchronize(device: torch.device) -> None:
 
 
 @contextmanager
-def _inference_context(device: torch.device, amp_dtype: str | None) -> Iterator[None]:
-    """No gradients and, with ``"bf16"``, bf16 autocast."""
-    with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp_dtype == "bf16"):
+def _inference_context(device: torch.device, amp_dtype: str | None, inference_mode: bool) -> Iterator[None]:
+    """No gradients (``no_grad`` or ``inference_mode``) and autocast in ``amp_dtype``, if it is not ``None``."""
+    grad_mode = torch.inference_mode() if inference_mode else torch.no_grad()
+    dtype = AMP_DTYPES.get(amp_dtype, torch.bfloat16)  # not used when amp_dtype is None
+    with grad_mode, torch.autocast(device.type, dtype=dtype, enabled=amp_dtype is not None):
         yield
+
+
+@contextmanager
+def _compiler_settings(config: BenchmarkConfig) -> Iterator[None]:
+    """cuDNN autotuning and the settings of Inductor and Dynamo of the protocol, restored at the end.
+
+    ``torch.compile`` compiles at the first call, so every call that can compile must run inside this context.
+    """
+    cudnn_benchmark = torch.backends.cudnn.benchmark
+    torch.backends.cudnn.benchmark = config.cudnn_benchmark
+    try:
+        with torch._inductor.config.patch(config.inductor), torch._dynamo.config.patch(config.dynamo):
+            yield
+    finally:
+        torch.backends.cudnn.benchmark = cudnn_benchmark
 
 
 def _compile(model: Callable[..., Any], config: BenchmarkConfig) -> Callable[..., Any]:
@@ -319,7 +356,10 @@ def _patched_topk(imposed: Tensor | None = None) -> Iterator[list[Tensor]]:
 
 
 def _max_abs_diff(outputs: tuple[Tensor, Tensor], reference: tuple[Tensor, Tensor]) -> dict[str, float]:
-    """Largest difference of scores and boxes between two ``(boxes, logits)``, query by query."""
+    """Largest difference of scores and boxes between two ``(boxes, logits)``, query by query.
+
+    It reads the outputs at once: with CUDA graphs the next call of the compiled model overwrites them.
+    """
     return {
         "scores": (outputs[1].float().sigmoid() - reference[1].float().sigmoid()).abs().max().item(),
         "boxes": (outputs[0].float() - reference[0].float()).abs().max().item(),
@@ -342,6 +382,9 @@ def _same_top_q_check(
     query-by-query difference is about 1 even when the computation is right. Imposing the ranking of the reference
     leaves only the numerical differences.
 
+    The compiled model is called three times: with CUDA graphs the first call is a warm-up, the second records the
+    graph and only the third replays it. It runs inside :func:`_compiler_settings`.
+
     Args:
         model: A model from :func:`build_inference_model`, not compiled.
         image: Input ``[1, 3, R, R]``, already on the device of the model.
@@ -354,18 +397,20 @@ def _same_top_q_check(
     Returns:
         How many positions of the ranking and how many selected patches change in eager mode in the precision of the
         run, and, with the ranking imposed, the largest differences of eager from eager fp32 (the precision alone) and
-        of compiled from eager (the compilation alone; ``None`` if the run was not compiled, or the error if this
-        second compilation fails).
+        of compiled from eager (the compilation alone, the largest of the three calls; ``None`` if the run was not
+        compiled, or the error if this second compilation fails).
     """
-    with _inference_context(image.device, amp_dtype), _patched_topk() as ranking:
+    with _inference_context(image.device, amp_dtype, config.inference_mode), _patched_topk() as ranking:
         model(image)
-    with _inference_context(image.device, amp_dtype), _patched_topk(top_q):
+    with _inference_context(image.device, amp_dtype, config.inference_mode), _patched_topk(top_q):
         eager = model(image)
         compiled_vs_eager = None
         if compiled:
             torch._dynamo.reset()
             try:
-                compiled_vs_eager = _max_abs_diff(_compile(model, config)(image), eager)
+                run = _compile(model, config)
+                calls = [_max_abs_diff(run(image), eager) for _ in range(3)]
+                compiled_vs_eager = {key: max(call[key] for call in calls) for key in calls[0]}
             except Exception as error:  # noqa: BLE001 - the timings of the run are already measured
                 compiled_vs_eager = {"error": repr(error)}
     return {
@@ -376,12 +421,24 @@ def _same_top_q_check(
     }
 
 
+def _latency_stats(times_ms: list[float]) -> dict[str, float]:
+    """Mean, median, standard deviation and 95th percentile of the latencies, in ms."""
+    return {
+        "mean": statistics.fmean(times_ms),
+        "median": statistics.median(times_ms),
+        "std": statistics.pstdev(times_ms),
+        "p95": statistics.quantiles(times_ms, n=20, method="inclusive")[18],
+    }
+
+
 def measure_latency(model: nn.Module, images: DataLoader, config: BenchmarkConfig) -> dict[str, Any]:
     """Time the forward of the model on every image, after compilation and warm-up.
 
-    The first call, which compiles, is timed apart. If compilation or bf16 fail, the model is measured without them,
-    in this order of preference: compiled in bf16, eager in bf16, compiled in fp32, eager in fp32; the errors are
-    recorded. Every forward is timed alone, between two GPU synchronizations, with the image already on the GPU.
+    The first call, which compiles, is timed apart. If compilation or the precision of the protocol fail, the model is
+    measured without them, in this order of preference: compiled with autocast, eager with autocast, compiled in fp32,
+    eager in fp32; the errors are recorded. Every forward is timed alone, with the image already on the GPU, in two
+    ways: ``perf_counter`` between two GPU synchronizations (the latency of the protocol) and, on the same forward,
+    CUDA events recorded just before and after it (inside the window of ``perf_counter``).
 
     Args:
         model: A model from :func:`build_inference_model`.
@@ -389,10 +446,13 @@ def measure_latency(model: nn.Module, images: DataLoader, config: BenchmarkConfi
         config: The settings of the run.
 
     Returns:
-        Latency in ms (mean, median, standard deviation, 95th percentile), FPS, time of the first call, peak memory,
-        what was actually compiled and in which precision, the errors that forced a fallback, the largest difference
-        of scores and boxes from the eager fp32 model on the first image, query by query, and the check with the same
-        top-Q of :func:`_same_top_q_check` (``None`` for a model without top-Q selection).
+        Latency in ms (mean, median, standard deviation, 95th percentile) with ``perf_counter`` and with CUDA events
+        (``None`` outside CUDA), FPS, time of the first call, peak memory allocated and reserved (the second includes
+        the memory pool of the CUDA graphs, which the replays do not allocate), what was actually compiled and in which
+        precision, the errors that forced a fallback, how many graphs Inductor did not turn into CUDA graphs and all
+        its counters (``cudagraph_recorded_non_static_inputs`` shows that CUDA graphs were recorded), the
+        largest difference of scores and boxes from the eager fp32 model on the first image, query by query, and the
+        check with the same top-Q of :func:`_same_top_q_check` (``None`` for a model without top-Q selection).
     """
     device = torch.device(config.device)
     model.to(device)
@@ -401,67 +461,85 @@ def measure_latency(model: nn.Module, images: DataLoader, config: BenchmarkConfi
         reference = model(first)
     top_q = ranking[0] if ranking else None
 
-    attempts = [(config.compile, config.amp_dtype), (False, config.amp_dtype), (config.compile, None), (False, None)]
-    errors: list[str] = []
-    for compiled, amp_dtype in dict.fromkeys(attempts):  # in order, without repetitions
-        torch._dynamo.reset()
-        run = _compile(model, config) if compiled else model
-        start = time.perf_counter()
-        try:
-            with _inference_context(device, amp_dtype):
-                boxes, logits = run(first)
-            _synchronize(device)
-        except Exception as error:  # noqa: BLE001 - the model is measured without what failed (§6)
-            errors.append(f"compile={compiled}, amp_dtype={amp_dtype}: {error!r}")
-            continue
-        first_call_s = time.perf_counter() - start
-        break
-    else:
-        raise RuntimeError("the model does not run: " + " | ".join(errors))
-
-    with _inference_context(device, amp_dtype):
-        done = 0
-        while done < config.warmup_iters:  # cycles over the images when they are fewer than the warm-up
-            for image in images:
-                run(image.to(device))
-                done += 1
-                if done == config.warmup_iters:
-                    break
-        _synchronize(device)
-        if device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(device)
-
-        times_ms = []
-        for image in images:
-            image = image.to(device)
-            _synchronize(device)
+    with _compiler_settings(config):
+        counters.clear()  # Dynamo's and Inductor's counters, for the CUDA graphs that were skipped
+        amp_dtype = config.amp_dtype
+        attempts = [(config.compile, amp_dtype), (False, amp_dtype), (config.compile, None), (False, None)]
+        errors: list[str] = []
+        for compiled, amp_dtype in dict.fromkeys(attempts):  # in order, without repetitions
+            torch._dynamo.reset()
+            run = _compile(model, config) if compiled else model
             start = time.perf_counter()
-            run(image)
+            try:
+                with _inference_context(device, amp_dtype, config.inference_mode):
+                    run(first)
+                _synchronize(device)
+            except Exception as error:  # noqa: BLE001 - the model is measured without what failed (§6)
+                errors.append(f"compile={compiled}, amp_dtype={amp_dtype}: {error!r}")
+                continue
+            first_call_s = time.perf_counter() - start
+            break
+        else:
+            raise RuntimeError("the model does not run: " + " | ".join(errors))
+
+        with _inference_context(device, amp_dtype, config.inference_mode):
+            done = 0
+            while done < config.warmup_iters:  # cycles over the images when they are fewer than the warm-up
+                for image in images:
+                    run(image.to(device))
+                    done += 1
+                    if done == config.warmup_iters:
+                        break
             _synchronize(device)
-            times_ms.append((time.perf_counter() - start) * 1000)
+            events = None
+            if device.type == "cuda":
+                torch.cuda.empty_cache()  # the reserved memory left by the eager reference and by the fallbacks
+                torch.cuda.reset_peak_memory_stats(device)
+                events = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
 
-    # after the timing, and after reading the peak memory: this check compiles the model a second time
-    peak_memory_mib = torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else None
-    same_top_q = None
-    if top_q is not None:
-        same_top_q = _same_top_q_check(model, first, reference, top_q, config, compiled, amp_dtype)
+            times_ms, event_times_ms = [], []
+            for image in images:
+                image = image.to(device)
+                _synchronize(device)
+                start = time.perf_counter()
+                if events:
+                    events[0].record()
+                run(image)
+                if events:
+                    events[1].record()
+                _synchronize(device)
+                times_ms.append((time.perf_counter() - start) * 1000)
+                if events:
+                    event_times_ms.append(events[0].elapsed_time(events[1]))
 
-    mean = statistics.fmean(times_ms)
+            peak_memory_mib = peak_reserved_mib = None
+            if device.type == "cuda":
+                peak_memory_mib = torch.cuda.max_memory_allocated(device) / 2**20
+                peak_reserved_mib = torch.cuda.max_memory_reserved(device) / 2**20
+            inductor_counters = dict(counters["inductor"])  # e.g. graphs recorded with an input copied at each replay
+            # after the warm-up: with CUDA graphs this call replays the graph
+            max_abs_diff = _max_abs_diff(run(first), reference)
+
+        # after the timing: this check compiles the model a second time
+        same_top_q = None
+        if top_q is not None:
+            same_top_q = _same_top_q_check(model, first, reference, top_q, config, compiled, amp_dtype)
+
+    latency = _latency_stats(times_ms)
     return {
-        "latency_ms": {
-            "mean": mean,
-            "median": statistics.median(times_ms),
-            "std": statistics.pstdev(times_ms),
-            "p95": statistics.quantiles(times_ms, n=20, method="inclusive")[18],
-        },
-        "fps": 1000 / mean,
+        "latency_ms": latency,
+        "latency_cuda_events_ms": _latency_stats(event_times_ms) if events else None,
+        "fps": 1000 / latency["mean"],
         "num_images": len(times_ms),
         "first_call_s": first_call_s,
         "peak_memory_mib": peak_memory_mib,
+        "peak_memory_reserved_mib": peak_reserved_mib,
         "compiled": compiled,
         "amp_dtype": amp_dtype,
         "fallback_errors": errors,
-        "max_abs_diff_from_eager_fp32": _max_abs_diff((boxes, logits), reference),
+        "cudagraph_skips": inductor_counters.get("cudagraph_skips", 0),
+        "inductor_counters": inductor_counters,
+        "max_abs_diff_from_eager_fp32": max_abs_diff,
         "same_top_q": same_top_q,
     }
 
@@ -473,14 +551,24 @@ def _attention(model: nn.Module) -> str:
     return model.backbone[0].encoder.encoder.config._attn_implementation
 
 
+def _triton_version() -> str | None:
+    """Version of triton, which Inductor uses on the GPU; ``None`` where it is not installed (Windows)."""
+    try:
+        return version("triton")
+    except PackageNotFoundError:
+        return None
+
+
 def environment_info(device: str) -> dict[str, Any]:
-    """GPU, versions, git commit and SLURM job of the run (EODT_SPEC.md §3.7)."""
+    """Node, GPU, versions, git commit and SLURM job of the run (EODT_SPEC.md §3.7)."""
     return {
+        "node": platform.node(),
         "gpu": torch.cuda.get_device_name(device) if torch.device(device).type == "cuda" else None,
         "python": platform.python_version(),
         "cuda": torch.version.cuda,
         "cudnn": torch.backends.cudnn.version(),
         "packages": {name: version(name) for name in _PACKAGES},
+        "triton": _triton_version(),
         "git_commit": _git("rev-parse", "HEAD").strip(),
         "git_status": _git("status", "--porcelain").splitlines(),  # uncommitted and untracked files
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
@@ -541,8 +629,9 @@ def compare_results(first: dict[str, Any], second: dict[str, Any]) -> list[str]:
         second: Record of the same model in the second job.
 
     Returns:
-        What fails the check: the model is not compiled or not in the precision of the protocol in a job, parameters
-        or MACs differ, or the mean latencies differ by more than :data:`MAX_LATENCY_DIFF`. Empty when all is right.
+        What fails the check: the model is not compiled or not in the precision of the protocol in a job, Inductor
+        skipped some CUDA graphs, parameters or MACs differ, or the mean latencies differ by more than
+        :data:`MAX_LATENCY_DIFF`. Empty when all is right.
     """
     failures = [
         f"{key} differs: {first[key]} vs {second[key]}" for key in ("params", "macs") if first[key] != second[key]
@@ -550,6 +639,9 @@ def compare_results(first: dict[str, Any], second: dict[str, Any]) -> list[str]:
     not_compiled = not first["compiled"], not second["compiled"]
     if any(not_compiled):
         failures.append(f"not compiled in {_jobs(*not_compiled)}")
+    skipped = first.get("cudagraph_skips", 0) > 0, second.get("cudagraph_skips", 0) > 0  # absent in the old records
+    if any(skipped):
+        failures.append(f"CUDA graphs skipped in {_jobs(*skipped)}")
     wrong_precision = [record["amp_dtype"] != record["protocol"]["amp_dtype"] for record in (first, second)]
     if any(wrong_precision):
         wrong = first if wrong_precision[0] else second

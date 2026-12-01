@@ -9,14 +9,16 @@ Measure one model per process, with the protocol of a YAML file of ``configs/ben
         --model configs/eodt/eodt_vits_576_l2-3_selection.yaml [--checkpoint <run>/last_ema.pth] --output <job>/x.json
     python scripts/eodt/benchmark.py run configs/benchmark/a100.yaml --published medium --output <job>/rfdetr_medium.json
 
-On Leonardo ``scripts/leonardo/benchmark.sh`` measures every model in one job. Then compare two jobs, the test of
-step 13 (same parameters and MACs, mean latencies within 2%)::
+On Leonardo ``scripts/leonardo/benchmark.sh`` measures every model in one job, on Legion
+``scripts/legion/benchmark.sh``. Then compare two jobs, the test of step 13 (same parameters and MACs, mean latencies within 2%)::
 
     python scripts/eodt/benchmark.py compare <job 1> <job 2>
 
-It prints, for every model of the first job, latency, FPS, peak memory, parameters, compilation and precision in the
-two jobs, MACs per component, and the verdict of the comparison; the exit code is 1 if a model fails or is missing from
-the second job. A model not compiled, or not in the precision of the protocol, fails even when the two jobs agree.
+It prints, for every model of the first job, latency in the two jobs, the mean with CUDA events in the first (the
+second way of timing, not used by the verdict), FPS, peak memory, parameters, compilation and precision in the two
+jobs, MACs per component, and the verdict of the comparison; the exit code is 1 if a model fails or is missing from
+the second job. A model not compiled, not in the precision of the protocol, or with CUDA graphs skipped by Inductor
+fails even when the two jobs agree.
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ from typing import Any
 from rfdetr.models.eodt.benchmark import MACS_NOTE, PUBLISHED, compare_results, load_benchmark_config, run_benchmark
 
 COMPILED = {True: "yes", False: "no"}
-PRECISION = {"bf16": "bf16", None: "fp32"}
+PRECISION = {"bf16": "bf16", "fp16": "fp16", None: "fp32"}
 
 
 def run(args: argparse.Namespace) -> None:
@@ -49,6 +51,10 @@ def run(args: argparse.Namespace) -> None:
         f", {record['fps']:.1f} FPS, compiled {record['compiled']}, amp {record['amp_dtype']}, "
         f"{record['macs']['total'] / 1e9:.2f} GMAC, {record['params'] / 1e6:.2f} M parameters -> {args.output}"
     )
+    events = record["latency_cuda_events_ms"]
+    if events is not None:
+        print(f"  CUDA events: {events['mean']:.3f} ms (median {events['median']:.3f}, std {events['std']:.3f})")
+    print(f"  cudagraph_skips: {record['cudagraph_skips']}")
     print(f"  max_abs_diff_from_eager_fp32: {json.dumps(record['max_abs_diff_from_eager_fp32'])}")
     print(f"  same_top_q: {json.dumps(record['same_top_q'])}")
 
@@ -70,7 +76,8 @@ def compare(args: argparse.Namespace) -> int:
         raise SystemExit(f"no JSON record in {args.first}")
     failed = False
     print(
-        f"{'model':<34} {'ms (1)':>8} {'ms (2)':>8} {'diff':>6} {'FPS':>7} {'MiB':>7} {'M par':>6} {'GMAC':>6} "
+        f"{'model':<34} {'ms (1)':>8} {'ms (2)':>8} {'diff':>6} {'ev (1)':>8} {'FPS':>7} {'MiB':>7} {'M par':>6} "
+        f"{'GMAC':>6} "
         f"{'compiled':>8} {'amp':>9}  verdict"
     )
     for name, record in first.items():
@@ -79,9 +86,11 @@ def compare(args: argparse.Namespace) -> int:
         failed |= bool(failures)
         mean = record["latency_ms"]["mean"]
         mean_2 = f"{other['latency_ms']['mean']:8.3f} {other['latency_ms']['mean'] / mean - 1:+6.1%}" if other else ""
+        events = record.get("latency_cuda_events_ms")  # absent in the old records, None outside CUDA
+        events_mean = f"{events['mean']:8.3f}" if events else "-"
         memory = record["peak_memory_mib"]
         print(
-            f"{name:<34} {mean:8.3f} {mean_2:>15} {record['fps']:7.1f} {memory or float('nan'):7.0f} "
+            f"{name:<34} {mean:8.3f} {mean_2:>15} {events_mean:>8} {record['fps']:7.1f} {memory or float('nan'):7.0f} "
             f"{record['params'] / 1e6:6.2f} {record['macs']['total'] / 1e9:6.2f} "
             f"{_per_job(record, other, 'compiled', COMPILED):>8} {_per_job(record, other, 'amp_dtype', PRECISION):>9}  "
             + ("PASS" if not failures else "FAIL: " + "; ".join(failures))

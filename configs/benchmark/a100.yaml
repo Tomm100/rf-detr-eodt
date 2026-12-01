@@ -1,5 +1,7 @@
 # Latency protocol of EODT_SPEC.md §6, for the numbers of the thesis: one A100 of Leonardo on a node reserved to the
 # benchmark (scripts/leonardo/benchmark.sh), the same settings for every model, as in EoMT (Appendix A.3).
+# The first protocol, with PyTorch 2.6 (requirements-eodt.txt) and without CUDA graphs: the jobs of step 13 ran with it.
+# The protocol with the compiler settings of Niccolò is a100_cudagraphs.yaml.
 # Read by rfdetr.models.eodt.benchmark.load_benchmark_config: every key is required, an unknown one is an error.
 #
 # Timed: the inference forward only (export()), from a preprocessed image already on the GPU to the boxes and logits
@@ -11,7 +13,11 @@ num_workers: 7  # image loading, outside the timer
 warmup_iters: 500  # after the first call, which compiles and is timed apart
 device: cuda
 amp_dtype: bf16  # bf16 autocast; fp32 (recorded) if a model does not support it
+inference_mode: false  # torch.no_grad around the forward passes
+cudnn_benchmark: false  # PyTorch's default
 compile: true  # torch.compile; eager (recorded) if a model does not compile
 compile_mode: default  # as EoMT; no CUDA graphs (§10)
 compile_backend: inductor
 fullgraph: true  # a graph break is an error, not a hidden slowdown
+inductor: {}  # Inductor's defaults: no CUDA graphs
+dynamo: {}

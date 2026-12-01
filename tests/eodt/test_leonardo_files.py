@@ -14,8 +14,11 @@ The jobs run only on Leonardo; on the PC these tests check that:
   srun gives each process the cores of sbatch;
 - ``prepare_offline.sh`` puts in the cache the DINOv2 weights of the three sizes for EoDT (timm) and for the baseline
   (Hugging Face), and its Python code downloads them and then loads them without internet;
-- ``benchmark.sh`` (step 13) measures EoDT, the rings of the baseline and RF-DETR's published checkpoints with the
-  A100 protocol on a reserved node, and ``prepare_offline.sh`` downloads those checkpoints;
+- ``benchmark.sh`` (step 13) measures the 24 models of the latency benchmark (EoDT, the rings of the baseline, RF-DETR's
+  published checkpoints and the models without trained weights) on a reserved node, with the first protocol or, given
+  PROTOCOL and the venv of the benchmark, with the compiler settings of Niccolò and two runs in fp16;
+  ``prepare_offline.sh`` downloads the published checkpoints; ``env.sh`` keeps the modules and the venv of training by
+  default; ``benchmark_debug.sh`` tries the new protocol in the debug queue;
 - ``eval_published.sh`` evaluates the models of the YAML file of ``configs/eval/`` given as argument, in the debug
   queue, on one GPU and within 30 minutes, from the published checkpoints that ``prepare_offline.sh`` downloads or
   from the ``last_ema.pth`` of our runs;
@@ -205,42 +208,123 @@ def test_prepare_offline_caches_dinov2() -> None:
         assert f"facebook/dinov2-small: {state}" in lines
 
 
+UNTRAINED_MODELS = {
+    "eodt_vitb_576_l2-3_selection.yaml",
+    "eodt_vitb_576_l2-3_learned.yaml",
+    "eodt_vitl_576_l2-4_selection.yaml",
+    "eodt_vitl_576_l2-4_learned.yaml",
+    "baseline_vitb_576_2xldec.yaml",
+    "baseline_vitb_576_2xldec_nowin.yaml",
+    "baseline_vitb_576_2xldec_nowin_noproj.yaml",
+    "baseline_vitl_576_2xldec_lrcd1.yaml",
+    "baseline_vitl_576_2xldec_nowin_lrcd1.yaml",
+    "baseline_vitl_576_2xldec_nowin_noproj_lrcd1.yaml",
+    "baseline_vitl_576_maxdec_lrcd1.yaml",
+    "baseline_vitl_576_maxdec_noproj_lrcd1.yaml",
+    *(f"rfdetr_table7_{size}.yaml" for size in ("xl", "2xl", "max")),
+}
+FP16_MODELS = ["configs/eodt/eodt_vits_576_l2-3_selection.yaml", "configs/baseline/baseline_medium_win.yaml"]
+BENCHMARK_VENV = "/leonardo_scratch/fast/IscrC_EoDT/tcentonz/eodt-bench-venv"
+
+
+def benchmark_lists(script: str) -> dict[str, list[str]]:
+    """The lists of models of a benchmark job: MODELS, PUBLISHED, UNTRAINED and FP16_MODELS."""
+    lists = {}
+    for name in ("MODELS", "UNTRAINED", "FP16_MODELS"):
+        found = re.search(rf'^{name}="\n(?P<paths>.*?)\n"', script, flags=re.DOTALL | re.M)
+        assert found is not None, name
+        lists[name] = found["paths"].split()
+    published = re.search(r'^PUBLISHED="(?P<names>[^"]*)"', script, flags=re.M)
+    assert published is not None
+    lists["PUBLISHED"] = published["names"].split()
+    return lists
+
+
+def _usage_exports(script: str) -> list[dict[str, str]]:
+    """The variables of every ``sbatch --export=ALL,...`` in the usage comment of a script."""
+    return [
+        dict(item.split("=", 1) for item in exports.split(","))
+        for exports in re.findall(r"#   sbatch --export=ALL,(\S+) scripts/", script)
+    ]
+
+
 def test_benchmark_job() -> None:
-    """benchmark.sh measures every model of §6 with the A100 protocol, on a reserved node.
+    """benchmark.sh measures every model of §6 with the protocol given (a100.yaml by default), on a reserved node.
 
     EoDT and the three rings of the baseline from their YAML files, every published checkpoint of RF-DETR, whose
-    weights prepare_offline.sh downloads into RF_HOME with their MD5, and the models without trained weights: EoDT on
-    ViT-B and ViT-L, the baselines on ViT-L (decoders of the Max and of the 2XL) and on ViT-B (decoder of the 2XL),
-    and the architectures of RF-DETR's Table 7.
+    weights prepare_offline.sh downloads into RF_HOME with their MD5, and the models without trained weights: EoDT
+    selection and learned on ViT-B and ViT-L, the rings of the baselines on ViT-B (decoder of the 2XL) and on ViT-L
+    (decoders of the 2XL and of the Max), and the architectures of RF-DETR's Table 7: 24 models. With PROTOCOL_FP16 also
+    EoDT-S selection and baseline_medium_win in fp16. The defaults are the first protocol and the venv of training.
     """
     script = (ROOT / "scripts" / "leonardo" / "benchmark.sh").read_text(encoding="utf-8")
-    models = re.search(r'MODELS="\n(?P<paths>.*?)\n"', script, flags=re.DOTALL)
-    published = re.search(r'PUBLISHED="(?P<names>[^"]*)"', script)
-    untrained = re.search(r'UNTRAINED="\n(?P<paths>.*?)\n"', script, flags=re.DOTALL)
+    lists = benchmark_lists(script)
     prepare = (ROOT / "scripts" / "leonardo" / "prepare_offline.sh").read_text(encoding="utf-8")
 
-    assert "#SBATCH --exclusive" in script
-    assert "PROTOCOL=configs/benchmark/a100.yaml" in script
-    assert models is not None and published is not None and untrained is not None
-    paths = models["paths"].split()
+    assert "#SBATCH --exclusive" in script and "#SBATCH --qos" not in script  # reserved node, normal queue
+    assert "PROTOCOL=${PROTOCOL:-configs/benchmark/a100.yaml}" in script
+    assert "PROTOCOL_FP16=${PROTOCOL_FP16:-}" in script and 'if [ -n "$PROTOCOL_FP16" ]; then' in script
+    paths = lists["MODELS"]
     assert {Path(path).parent.name for path in paths} == {"eodt", "baseline"}
     assert {Path(path).name for path in paths if "baseline" in path} == {
         f"baseline_medium_{ring}.yaml" for ring in ("win", "nowin", "nowin_noproj")
     }
-    assert {Path(path).name for path in untrained["paths"].split()} == {
-        "eodt_vitb_576_l2-3_selection.yaml",
-        "eodt_vitl_576_l2-4_selection.yaml",
-        "baseline_vitl_576_maxdec_lrcd1.yaml",
-        "baseline_vitl_576_2xldec_lrcd1.yaml",
-        "baseline_vitb_576_2xldec.yaml",
-        *(f"rfdetr_table7_{size}.yaml" for size in ("xl", "2xl", "max")),
-    }
-    for path in paths + untrained["paths"].split():
+    assert {Path(path).name for path in lists["UNTRAINED"]} == UNTRAINED_MODELS
+    assert len(paths) + len(lists["PUBLISHED"]) + len(lists["UNTRAINED"]) == 24
+    assert lists["FP16_MODELS"] == FP16_MODELS
+    for path in paths + lists["UNTRAINED"]:
         load_configs(ROOT / path)
-    assert published["names"].split() == list(PUBLISHED)
+    assert lists["PUBLISHED"] == list(PUBLISHED)
     assert "for name in PUBLISHED:" in prepare and ".md5_hash" in prepare
+    assert "python scripts/eodt/cuda_env.py" in script
+    # the usage of the new protocol: its YAML files, the venv of the benchmark and no cuda module
+    assert _usage_exports(script) == [
+        {
+            "PROTOCOL": "configs/benchmark/a100_cudagraphs.yaml",
+            "PROTOCOL_FP16": "configs/benchmark/a100_cudagraphs_fp16.yaml",
+            "EODT_VENV": BENCHMARK_VENV,
+            "EODT_MODULES": "python",
+        },
+        {"CHECKPOINT": "last_ema.pth"},
+    ]
+    for path in ("configs/benchmark/a100_cudagraphs.yaml", "configs/benchmark/a100_cudagraphs_fp16.yaml"):
+        assert (ROOT / path).exists()
     env = (ROOT / "scripts" / "leonardo" / "env.sh").read_text(encoding="utf-8")
     assert "export RF_HOME=$WORK_DIR/rfdetr_cache" in env
+
+
+def test_env_defaults_are_those_of_training() -> None:
+    """env.sh loads python and cuda and the venv of training unless EODT_MODULES and EODT_VENV say otherwise."""
+    env = (ROOT / "scripts" / "leonardo" / "env.sh").read_text(encoding="utf-8")
+
+    assert "module load ${EODT_MODULES:-python cuda}\n" in env
+    assert "source ${EODT_VENV:-/leonardo_scratch/fast/IscrC_EoDT/tcentonz/eodt-venv}/bin/activate\n" in env
+
+
+def test_benchmark_debug_job() -> None:
+    """benchmark_debug.sh tries the new protocol in the debug queue (≤ 30 min) with the venv of the benchmark.
+
+    Reserved node as the full job, python module only (no cuda), the CUDA libraries that PyTorch loads, the diagnosis of
+    RF-DETR's code before the two fixes, then EoDT-S selection, baseline_medium_win and the published Medium in bf16 and
+    the first two in fp16.
+    """
+    script = (ROOT / "scripts" / "leonardo" / "benchmark_debug.sh").read_text(encoding="utf-8")
+    time = re.search(r"#SBATCH --time=(\d+):(\d+):(\d+)", script)
+    models = re.search(r'^MODELS="\n(?P<paths>.*?)\n"', script, flags=re.DOTALL | re.M)
+
+    assert "#SBATCH --qos=boost_qos_dbg" in script and "#SBATCH --exclusive" in script
+    assert "#SBATCH --gres=gpu:1" in script and "#SBATCH --cpus-per-task=8" in script
+    assert time is not None and int(time[1]) * 60 + int(time[2]) <= 30
+    assert f"export EODT_VENV={BENCHMARK_VENV}\n" in script and "export EODT_MODULES=python\n" in script
+    assert script.index("export EODT_VENV") < script.index("source ")
+    assert "PROTOCOL=configs/benchmark/a100_cudagraphs.yaml\n" in script
+    assert "PROTOCOL_FP16=configs/benchmark/a100_cudagraphs_fp16.yaml\n" in script
+    assert "python scripts/eodt/cuda_env.py" in script and "which gcc" in script
+    assert "diagnose_compile.py $PROTOCOL --cases c2f_original proposals_original" in script
+    assert models is not None and models["paths"].split() == FP16_MODELS
+    assert "--published medium" in script and "_fp16.json" in script
+    for path in models["paths"].split():
+        load_configs(ROOT / path)
 
 
 def test_eval_published_job() -> None:
@@ -295,6 +379,7 @@ def test_scripts_have_unix_line_endings() -> None:
 
     assert {script.name for script in scripts} == {
         "benchmark.sh",
+        "benchmark_debug.sh",
         "env.sh",
         "eval_published.sh",
         "overfit.sh",

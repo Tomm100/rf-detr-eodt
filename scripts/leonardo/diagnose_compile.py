@@ -11,7 +11,11 @@ traceback of every failure. A case that fails in bf16 is tried again without Ind
 its unrolled reductions, to see whether the failure goes through them: a diagnosis, not a fix.
 
 The cause was ``gen_encoder_output_proposals``, rewritten since then (EODT_SPEC.md §8, point 10): every case must now
-compile. On a GPU node, from the code folder::
+compile. Every attempt also compares the compiled function with the eager one on the same inputs and in the same
+precision, since a wrong compilation does not always fail: Dynamo of torch 2.6 compiled ``C2f.forward`` into another
+function (§8, point 9). The cases ``c2f_original`` and ``proposals_original`` run RF-DETR's code before the two fixes,
+to see whether a newer torch still needs them. The settings of the compiler (cuDNN, Inductor, Dynamo) are those of the
+YAML file. On a GPU node, from the code folder::
 
     python scripts/leonardo/diagnose_compile.py configs/benchmark/a100.yaml
     python scripts/leonardo/diagnose_compile.py configs/benchmark/a100.yaml --cases first_stage reparam_select
@@ -30,19 +34,23 @@ import argparse
 import json
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from types import MethodType
 from typing import Any, NamedTuple
 
 import torch
 from torch import Tensor, nn
 from torch._inductor import config as inductor_config
+from torch.utils._pytree import tree_leaves
 
+from rfdetr.models.backbone.projector import C2f
 from rfdetr.models.eodt.benchmark import (
     BenchmarkConfig,
     _compile,
+    _compiler_settings,
     _inference_context,
     build_inference_model,
     environment_info,
@@ -73,14 +81,15 @@ ATTEMPTS = (
 
 
 class Run(NamedTuple):
-    """Where and in which precision a case runs."""
+    """Where, in which precision and with which grad mode (``inference_mode`` or ``no_grad``) a case runs."""
 
     device: torch.device
     amp_dtype: str | None
+    inference_mode: bool = False
 
     def randn(self, *shape: int) -> Tensor:
         """Random features in the precision of the run, as the model produces them under autocast."""
-        dtype = torch.bfloat16 if self.amp_dtype == "bf16" else torch.float32
+        dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(self.amp_dtype, torch.float32)
         return torch.randn(*shape, device=self.device, dtype=dtype)
 
 
@@ -177,7 +186,7 @@ def eodt_learned(run: Run) -> tuple[Callable[..., Any], tuple[Any, ...]]:
 def baseline_transformer(run: Run) -> tuple[Callable[..., Any], tuple[Any, ...]]:
     """Only the transformer (first stage and decoder) of the baseline, on features computed in eager mode."""
     model, resolution = _model(BASELINE, run.device)
-    with _inference_context(run.device, run.amp_dtype):
+    with _inference_context(run.device, run.amp_dtype, run.inference_mode):
         srcs, _, poss, cross_attn_srcs = model.backbone(_image(resolution, run.device))
     refpoints, queries = model.refpoint_embed.weight[: model.num_queries], model.query_feat.weight[: model.num_queries]
 
@@ -191,6 +200,58 @@ def baseline_medium_win(run: Run) -> tuple[Callable[..., Any], tuple[Any, ...]]:
     """The whole inference forward of the baseline with windows."""
     model, resolution = _model(BASELINE, run.device)
     return model, (_image(resolution, run.device),)
+
+
+def _c2f_original_forward(self: C2f, x: Tensor) -> Tensor:
+    """``C2f.forward`` of RF-DETR before the fix of EODT_SPEC.md §8, point 9 (ref-rfdetr, ``projector.py``)."""
+    y = list(self.cv1(x).split((self.c, self.c), 1))
+    y.extend(m(y[-1]) for m in self.m)
+    return self.cv2(torch.cat(y, 1))
+
+
+def c2f_original(run: Run) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+    """RF-DETR's original ``C2f.forward``, with the C2f of the baseline's projector (3 bottlenecks, LayerNorm)."""
+    module = C2f(256, 256, 3, layer_norm=True).eval().requires_grad_(False).to(run.device)
+    return MethodType(_c2f_original_forward, module), (run.randn(1, 256, *GRID),)
+
+
+def _proposals_original(
+    memory: Tensor, spatial_shapes: Sequence[tuple[int, int]], unsigmoid: bool
+) -> tuple[Tensor, Tensor]:
+    """``gen_encoder_output_proposals`` of RF-DETR before the fix of EODT_SPEC.md §8, point 10, without padding mask.
+
+    From ref-rfdetr, ``transformer.py``, with only the branches of ``memory_padding_mask is None``: the ``cat`` of
+    ``grid`` and ``scale`` inside the ``cat`` of the proposal, then ``.all(-1)``.
+    """
+    proposals = []
+    batch_size = memory.shape[0]
+    for lvl, (height, width) in enumerate(spatial_shapes):
+        valid_height = torch.zeros_like(memory[:, 0, 0], dtype=torch.long) + height
+        valid_width = torch.zeros_like(memory[:, 0, 0], dtype=torch.long) + width
+        grid_y, grid_x = torch.meshgrid(
+            torch.linspace(0, height - 1, height, dtype=torch.float32, device=memory.device),
+            torch.linspace(0, width - 1, width, dtype=torch.float32, device=memory.device),
+            indexing="ij",
+        )
+        grid = torch.cat([grid_x.unsqueeze(-1), grid_y.unsqueeze(-1)], -1)
+        scale = torch.cat([valid_width.unsqueeze(-1), valid_height.unsqueeze(-1)], 1).reshape(-1, 1, 1, 2)
+        proposals_grid = (grid.unsqueeze(0) + 0.5) / scale.float()
+        wh = torch.ones_like(proposals_grid) * 0.05 * (2.0**lvl)
+        proposals.append(torch.cat((proposals_grid, wh), -1).reshape(batch_size, -1, 4))
+    output_proposals = torch.cat(proposals, 1)
+    output_proposals_valid = ((output_proposals > 0.01) & (output_proposals < 0.99)).all(-1, keepdim=True)
+    if unsigmoid:
+        output_proposals = torch.log(output_proposals / (1 - output_proposals))
+        output_proposals = output_proposals.masked_fill(~output_proposals_valid, float("inf"))
+    else:
+        output_proposals = output_proposals.masked_fill(~output_proposals_valid, float(0))
+    output_memory = memory.masked_fill(~output_proposals_valid, float(0))
+    return output_memory.to(memory.dtype), output_proposals.to(memory.dtype)
+
+
+def proposals_original(run: Run) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+    """RF-DETR's original ``gen_encoder_output_proposals``, as the first stage of EoDT calls it (one level)."""
+    return lambda memory: _proposals_original(memory, [GRID], unsigmoid=False), (run.randn(1, PATCHES, WIDTH),)
 
 
 CASES: dict[str, Case] = {
@@ -207,35 +268,50 @@ CASES: dict[str, Case] = {
     "eodt_learned": eodt_learned,
     "baseline_transformer": baseline_transformer,
     "baseline_medium_win": baseline_medium_win,
+    "c2f_original": c2f_original,
+    "proposals_original": proposals_original,
 }
+
+
+def _max_abs_diff(outputs: Any, reference: Any) -> float:
+    """Largest difference between the tensors of two outputs; equal values (also infinite ones) differ by 0."""
+    diffs = [
+        torch.where(out == ref, 0.0, (out.float() - ref.float()).abs()).max().item()
+        for out, ref in zip(tree_leaves(outputs), tree_leaves(reference))
+        if isinstance(out, Tensor)
+    ]
+    return max(diffs, default=0.0)
 
 
 def attempt(
     case: Case, run: Run, config: BenchmarkConfig, inductor_settings: Mapping[str, Any] | None = None
-) -> tuple[float, str | None]:
-    """Compile and run one case, and print the full traceback if it fails.
+) -> tuple[float, str | None, float | None]:
+    """Compile and run one case, compare it with eager mode, and print the full traceback if it fails.
 
     Args:
         case: The case.
-        run: Device and precision.
-        config: The settings of ``torch.compile``.
+        run: Device, precision and grad mode.
+        config: The settings of ``torch.compile`` and of the compiler (applied with ``_compiler_settings``).
         inductor_settings: Values of ``torch._inductor.config`` for this attempt only.
 
     Returns:
-        The time of the compilation and of the first call in seconds, and the error in one line (``None`` if it works).
+        The time of the compilation and of the first call in seconds, the error in one line (``None`` if it works),
+        and the largest difference of the compiled outputs from the eager ones (``None`` if it fails).
     """
     function, inputs = case(run)
     torch._dynamo.reset()
-    error = None
-    start = time.perf_counter()
-    try:
-        with inductor_config.patch(**(inductor_settings or {})), _inference_context(run.device, run.amp_dtype):
-            _compile(function, config)(*inputs)
-    except Exception as exception:  # noqa: BLE001 - a failure is the result of the attempt
-        print(traceback.format_exc())
-        inner = getattr(exception, "inner_exception", exception)  # BackendCompilerFailed wraps the error of Inductor
-        error = f"{type(inner).__name__}: {' '.join(str(inner).splitlines()[:1])}"
-    return time.perf_counter() - start, error
+    error = diff = None
+    with _compiler_settings(config), _inference_context(run.device, run.amp_dtype, run.inference_mode):
+        eager = function(*inputs)
+        start = time.perf_counter()
+        try:
+            with inductor_config.patch(**(inductor_settings or {})):
+                diff = _max_abs_diff(_compile(function, config)(*inputs), eager)
+        except Exception as exception:  # noqa: BLE001 - a failure is the result of the attempt
+            print(traceback.format_exc())
+            inner = getattr(exception, "inner_exception", exception)  # BackendCompilerFailed wraps Inductor's error
+            error = f"{type(inner).__name__}: {' '.join(str(inner).splitlines()[:1])}"
+    return time.perf_counter() - start, error, diff
 
 
 def run_cases(cases: Mapping[str, Case], config: BenchmarkConfig) -> dict[str, dict[str, tuple[float, str | None]]]:
@@ -256,9 +332,11 @@ def run_cases(cases: Mapping[str, Case], config: BenchmarkConfig) -> dict[str, d
             if inductor_settings and results[name]["bf16"][1] is None:
                 continue
             print(f"\n=== {name} | {label}", flush=True)
-            seconds, error = attempt(case, Run(device, amp_dtype), config, inductor_settings)
+            run = Run(device, amp_dtype, config.inference_mode)
+            seconds, error, diff = attempt(case, run, config, inductor_settings)
             results[name][label] = seconds, error
-            print(f"--- {name} | {label}: {'FAIL' if error else 'ok'} in {seconds:.1f} s {error or ''}", flush=True)
+            outcome = error or f"max abs diff from eager {diff:.3g}"
+            print(f"--- {name} | {label}: {'FAIL' if error else 'ok'} in {seconds:.1f} s {outcome}", flush=True)
     return results
 
 

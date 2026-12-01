@@ -1,0 +1,25 @@
+# Local trial of the protocol with CUDA graphs on the PC (GTX 1650), to check that the script works with them: its
+# numbers are not the ones of the thesis (a100_cudagraphs.yaml, h200.yaml). It differs from a100_cudagraphs.yaml where
+# the PC cannot do the same:
+# - coco_mini instead of COCO val2017, with a shorter warm-up;
+# - fp32: no bf16 on the GTX 1650;
+# - compile backend "cudagraphs" instead of Inductor, which needs triton (missing on Windows): Dynamo captures the graph
+#   (fullgraph) and runs it as CUDA graphs with the same CUDA graph trees of Inductor, so the outputs overwritten by the
+#   next replay and the top-Q imposed on a graph are tested here too; without Inductor its settings do not apply.
+# Works with both environments, PyTorch 2.6 (.venv) and 2.14.1 (.venv-bench).
+# Read by rfdetr.models.eodt.benchmark.load_benchmark_config: every key is required, an unknown one is an error.
+
+dataset_dir: C:/dev/tesi/data/coco_mini
+num_images: null  # all the 20 images
+num_workers: 0
+warmup_iters: 50
+device: cuda
+amp_dtype: null
+inference_mode: true
+cudnn_benchmark: true
+compile: true
+compile_mode: default
+compile_backend: cudagraphs
+fullgraph: true
+inductor: {}
+dynamo: {}

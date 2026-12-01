@@ -13,7 +13,11 @@ num_workers: 0
 warmup_iters: 50
 device: cuda
 amp_dtype: null
+inference_mode: false  # torch.no_grad around the forward passes
+cudnn_benchmark: false  # PyTorch's default
 compile: true
 compile_mode: default
 compile_backend: eager
 fullgraph: true
+inductor: {}  # Inductor's defaults: no CUDA graphs
+dynamo: {}

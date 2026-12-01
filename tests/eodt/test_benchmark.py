@@ -11,12 +11,21 @@ Covers:
   evaluated before extending the list.
 - The published checkpoint with one group of queries gives the outputs of the one with 13 groups.
 - ``count_macs`` counts the attention also on the CPU, where ``FlopCounterMode`` misses the fused SDPA.
-- Trained weights load strictly; the YAML of the protocol is the one decided; ``compare_results`` and the
-  ``compare`` command apply the 2% criterion and fail a model not compiled or not in the precision of the protocol.
-- A run on coco_mini writes a complete record, and a model that does not compile is measured without compiling.
+- Trained weights load strictly; the YAML files of the protocols are the ones decided (the first, a100.yaml, and the
+  one with the compiler settings of Niccolò, for A100 and H200, in bf16 and fp16); the settings of the compiler are
+  applied and restored, and the keys of the new protocols exist in PyTorch 2.14; ``compare_results`` and the
+  ``compare`` command apply the 2% criterion and fail a model not compiled, not in the precision of the protocol or
+  with CUDA graphs skipped.
+- A run on coco_mini writes a complete record, and a model that does not compile is measured without compiling. On the
+  GPU: with CUDA graphs (Dynamo's ``cudagraphs`` backend, the CUDA graph trees of Inductor without triton) the graphs
+  are recorded and replayed, the outputs are the eager ones and the check with the same top-Q holds; fp16 autocast;
+  latency also with CUDA events.
 - ``torch.topk`` can be imposed, also on a compiled model: the check of the compiled model with the same top-Q.
-- ``scripts/leonardo/diagnose_compile.py`` runs its cases and reports a failure without stopping. Windows has no triton,
-  so only the graph capture is tested here: what Inductor does is seen only on Leonardo.
+- ``scripts/leonardo/diagnose_compile.py`` runs its cases, compares them with eager mode and reports a failure without
+  stopping; RF-DETR's original ``C2f.forward`` is compiled wrongly by Dynamo of PyTorch 2.6 and rightly by 2.14.
+  Windows has no triton, so only the graph capture is tested here: what Inductor does is seen only on Leonardo.
+- The models added for the latency only (the rings of the baselines on ViT-B and ViT-L, EoDT learned on ViT-B and
+  ViT-L) differ from the YAML they copy only in the fields of their role.
 - The architectures XL, 2XL and Max of RF-DETR's Table 7 hold the values of the table and give the parameters and the
   GFLOPs of the paper (Appendix E), from which their decoder was inferred; the same numbers on the Medium calibrate
   the comparison.
@@ -32,8 +41,11 @@ from typing import Any
 
 import pytest
 import torch
+import torch._dynamo.config
+import torch._inductor.config
 import torch.nn.functional as F  # noqa: N812
 import yaml
+from packaging.version import Version
 from torch import Tensor, nn
 
 from rfdetr.config import RFDETRMediumConfig
@@ -42,6 +54,8 @@ from rfdetr.models.eodt.benchmark import (
     MAX_LATENCY_DIFF,
     PUBLISHED,
     BenchmarkConfig,
+    _compiler_settings,
+    _inference_context,
     _patched_topk,
     build_inference_model,
     compare_results,
@@ -75,10 +89,17 @@ MODEL_YAMLS = {
 # The models of the benchmark without trained weights (EODT_SPEC.md §6): slow on the CPU
 UNTRAINED_YAMLS = {
     "eodt_vitb": CONFIGS / "eodt" / "eodt_vitb_576_l2-3_selection.yaml",
+    "eodt_vitb_learned": CONFIGS / "eodt" / "eodt_vitb_576_l2-3_learned.yaml",
     "eodt_vitl": CONFIGS / "eodt" / "eodt_vitl_576_l2-4_selection.yaml",
+    "eodt_vitl_learned": CONFIGS / "eodt" / "eodt_vitl_576_l2-4_learned.yaml",
     "baseline_vitl_maxdec": CONFIGS / "baseline" / "baseline_vitl_576_maxdec_lrcd1.yaml",
+    "baseline_vitl_maxdec_noproj": CONFIGS / "baseline" / "baseline_vitl_576_maxdec_noproj_lrcd1.yaml",
     "baseline_vitl_2xldec": CONFIGS / "baseline" / "baseline_vitl_576_2xldec_lrcd1.yaml",
+    "baseline_vitl_2xldec_nowin": CONFIGS / "baseline" / "baseline_vitl_576_2xldec_nowin_lrcd1.yaml",
+    "baseline_vitl_2xldec_nowin_noproj": CONFIGS / "baseline" / "baseline_vitl_576_2xldec_nowin_noproj_lrcd1.yaml",
     "baseline_vitb_2xldec": CONFIGS / "baseline" / "baseline_vitb_576_2xldec.yaml",
+    "baseline_vitb_2xldec_nowin": CONFIGS / "baseline" / "baseline_vitb_576_2xldec_nowin.yaml",
+    "baseline_vitb_2xldec_nowin_noproj": CONFIGS / "baseline" / "baseline_vitb_576_2xldec_nowin_noproj.yaml",
     "rfdetr_table7_xl": CONFIGS / "baseline" / "rfdetr_table7_xl.yaml",
     "rfdetr_table7_2xl": CONFIGS / "baseline" / "rfdetr_table7_2xl.yaml",
     "rfdetr_table7_max": CONFIGS / "baseline" / "rfdetr_table7_max.yaml",
@@ -104,6 +125,8 @@ _CASE_NAMES = (
     "eodt_learned",
     "baseline_transformer",
     "baseline_medium_win",
+    "c2f_original",
+    "proposals_original",
 )
 EODT_COMPONENTS = {"vit_l1", "vit_l2", "first_stage", "heads"}
 LWDETR_COMPONENTS = {"vit", "projector", "first_stage", "decoder", "heads"}
@@ -143,7 +166,10 @@ def test_eodt_forward_export_matches_forward(query_mode: str) -> None:
 def test_inference_model(name: str) -> None:
     """The benchmarked model computes the eval forward, also when compiled, and its MACs per component add up.
 
-    Built twice with the same seed: as for training (eval forward) and for the benchmark (``export()``).
+    Built twice with the same seed: as for training (eval forward) and for the benchmark (``export()``). The export
+    forward gets the top-Q ranking of the eval forward: the two compute in a different order, and at initialization
+    two patches can have first-stage scores within 1e-6, which swaps their queries (baseline on ViT-L with the decoder
+    of the Max without projector: patches 1118 and 1295, scores -3.0472500 and -3.0472507, positions 140 and 141).
     """
     path = {**MODEL_YAMLS, **UNTRAINED_YAMLS}[name]
     torch.manual_seed(0)
@@ -153,10 +179,14 @@ def test_inference_model(name: str) -> None:
     image = _image(model_config.resolution)
 
     with torch.no_grad():
-        out = reference(image)
-        boxes, logits = model(image)
+        with _patched_topk() as ranking:
+            out = reference(image)
+        with _patched_topk(ranking[0] if ranking else None):  # no ranking with learned queries
+            boxes, logits = model(image)
+            torch._dynamo.reset()
+            compiled = torch.compile(model, backend="eager", fullgraph=True, dynamic=False)
+            compiled_boxes, compiled_logits = compiled(image)
         torch._dynamo.reset()
-        compiled_boxes, compiled_logits = torch.compile(model, backend="eager", fullgraph=True, dynamic=False)(image)
 
     torch.testing.assert_close(boxes, out["pred_boxes"])
     torch.testing.assert_close(logits, out["pred_logits"])
@@ -167,7 +197,7 @@ def test_inference_model(name: str) -> None:
     components = EODT_COMPONENTS if isinstance(model, EoDT) else LWDETR_COMPONENTS
     assert set(macs) == {"total", "other", *components}
     assert macs["other"] == 0
-    first_stage_absent = name == "eodt_learned"
+    first_stage_absent = isinstance(model, EoDT) and "learned" in name
     assert all(macs[key] > 0 for key in components - ({"first_stage"} if first_stage_absent else set()))
     assert macs["first_stage"] == 0 if first_stage_absent else macs["first_stage"] > 0
 
@@ -233,6 +263,71 @@ def test_eodt_on_larger_vit(name: str, changes: dict[str, Any]) -> None:
     assert _changed(base_model, model) == changes
     assert _changed(base_train, train) == _own_run(path)
     load_configs(path)
+
+
+def _last_block_only(path: Path) -> dict[str, Any]:
+    """The model keys of a ring without projector: the decoder reads only the last block of the ViT."""
+    return {"out_feature_indexes": [24 if "vitl" in path.name else 12], "projector": False}
+
+
+@pytest.mark.parametrize(
+    ("derived", "base", "changes"),
+    [
+        # the rings of the Medium, the pattern of the others
+        ("baseline/baseline_medium_nowin.yaml", "baseline/baseline_medium_win.yaml", {"num_windows": 1}),
+        ("baseline/baseline_medium_nowin_noproj.yaml", "baseline/baseline_medium_nowin.yaml", None),
+        ("baseline/baseline_vitb_576_2xldec_nowin.yaml", "baseline/baseline_vitb_576_2xldec.yaml", {"num_windows": 1}),
+        ("baseline/baseline_vitb_576_2xldec_nowin_noproj.yaml", "baseline/baseline_vitb_576_2xldec_nowin.yaml", None),
+        (
+            "baseline/baseline_vitl_576_2xldec_nowin_lrcd1.yaml",
+            "baseline/baseline_vitl_576_2xldec_lrcd1.yaml",
+            {"num_windows": 1},
+        ),
+        (
+            "baseline/baseline_vitl_576_2xldec_nowin_noproj_lrcd1.yaml",
+            "baseline/baseline_vitl_576_2xldec_nowin_lrcd1.yaml",
+            None,
+        ),
+        # the decoder of the Max has one window already: only the ring without projector
+        ("baseline/baseline_vitl_576_maxdec_noproj_lrcd1.yaml", "baseline/baseline_vitl_576_maxdec_lrcd1.yaml", None),
+        ("eodt/eodt_vitb_576_l2-3_learned.yaml", "eodt/eodt_vitb_576_l2-3_selection.yaml", {"query_mode": "learned"}),
+        ("eodt/eodt_vitl_576_l2-4_learned.yaml", "eodt/eodt_vitl_576_l2-4_selection.yaml", {"query_mode": "learned"}),
+    ],
+    ids=[
+        "medium_nowin",
+        "medium_nowin_noproj",
+        "vitb_2xldec_nowin",
+        "vitb_2xldec_nowin_noproj",
+        "vitl_2xldec_nowin",
+        "vitl_2xldec_nowin_noproj",
+        "vitl_maxdec_noproj",
+        "eodt_vitb_learned",
+        "eodt_vitl_learned",
+    ],
+)
+def test_latency_only_rings(derived: str, base: str, changes: dict[str, Any] | None) -> None:
+    """The rings of the baseline and EoDT learned on ViT-B and ViT-L, for the latency only, are built as the rings of
+    the Medium: a copy of their model with only the fields of their role changed (``None``: the ring without projector)
+    and the training configuration with only their own output_dir and run.
+    """
+    base_path, path = CONFIGS / base, CONFIGS / derived
+    base_model, base_train = _init_args(base_path)
+    model, train = _init_args(path)
+    content, base_content = (yaml.safe_load(file.read_text(encoding="utf-8")) for file in (path, base_path))
+
+    assert _changed(base_model, model) == (changes if changes is not None else _last_block_only(path))
+    assert _changed(base_train, train) == _own_run(path)
+    for key in ("model_config", "train_config"):  # same classes
+        assert content["model"][key]["class_path"] == base_content["model"][key]["class_path"]
+    load_configs(path)
+
+
+def test_maxdec_baseline_has_no_windows() -> None:
+    """The baseline on ViT-L with the decoder of the Max has one window, as the Max of Table 7: no ring without
+    windows to add.
+    """
+    assert _init_args(UNTRAINED_YAMLS["baseline_vitl_maxdec"])[0]["num_windows"] == 1
+    assert _init_args(UNTRAINED_YAMLS["rfdetr_table7_max"])[0]["num_windows"] == 1
 
 
 @pytest.mark.parametrize("size", list(TABLE_7))
@@ -343,26 +438,53 @@ def test_load_checkpoint_is_strict(tmp_path: Path) -> None:
         load_checkpoint(other, path)
 
 
+A100_PROTOCOL = {
+    "dataset_dir": "/leonardo_scratch/fast/IscrC_EoDT/coco",
+    "num_images": None,
+    "num_workers": 7,
+    "warmup_iters": 500,
+    "device": "cuda",
+    "amp_dtype": "bf16",
+    "inference_mode": False,
+    "cudnn_benchmark": False,
+    "compile": True,
+    "compile_mode": "default",
+    "compile_backend": "inductor",
+    "fullgraph": True,
+    "inductor": {},
+    "dynamo": {},
+}
+# The compiler settings of Niccolò kept by the protocols with CUDA graphs (a100_cudagraphs.yaml says which are left out)
+NICCOLO_INDUCTOR = {
+    "triton.cudagraphs": True,
+    "cpp_wrapper": False,
+    "combo_kernels": True,
+    "combo_kernel_allow_mixed_sizes": 0,
+    "size_asserts": False,
+    "alignment_asserts": False,
+    "scalar_asserts": False,
+}
+NEW_PROTOCOLS = ("a100_cudagraphs", "a100_cudagraphs_fp16", "h200", "h200_fp16")
+
+
+def _protocol(name: str) -> BenchmarkConfig:
+    """Read the protocol ``configs/benchmark/<name>.yaml``."""
+    return load_benchmark_config(CONFIGS / "benchmark" / f"{name}.yaml")
+
+
+def _differences(first: BenchmarkConfig, second: BenchmarkConfig) -> set[str]:
+    """The keys where two protocols differ."""
+    return {key for key, value in first.model_dump().items() if getattr(second, key) != value}
+
+
 def test_protocol_files(tmp_path: Path) -> None:
     """``a100.yaml`` holds the protocol of §6 as decided for step 13; a wrong file is rejected."""
-    a100 = load_benchmark_config(CONFIGS / "benchmark" / "a100.yaml")
-    local = load_benchmark_config(CONFIGS / "benchmark" / "local.yaml")
+    a100 = _protocol("a100")
+    local = _protocol("local")
 
-    assert a100.model_dump() == {
-        "dataset_dir": "/leonardo_scratch/fast/IscrC_EoDT/coco",
-        "num_images": None,
-        "num_workers": 7,
-        "warmup_iters": 500,
-        "device": "cuda",
-        "amp_dtype": "bf16",
-        "compile": True,
-        "compile_mode": "default",
-        "compile_backend": "inductor",
-        "fullgraph": True,
-    }
+    assert a100.model_dump() == A100_PROTOCOL  # the settings of the compiler at PyTorch's defaults
     # the local trial differs only where the PC cannot do the same
-    differences = {key for key, value in local.model_dump().items() if getattr(a100, key) != value}
-    assert differences == {"dataset_dir", "num_workers", "warmup_iters", "amp_dtype", "compile_backend"}
+    assert _differences(local, a100) == {"dataset_dir", "num_workers", "warmup_iters", "amp_dtype", "compile_backend"}
 
     content = yaml.safe_load((CONFIGS / "benchmark" / "a100.yaml").read_text(encoding="utf-8"))
     for broken in ({**content, "batch_size": 1}, {key: value for key, value in content.items() if key != "fullgraph"}):
@@ -373,6 +495,94 @@ def test_protocol_files(tmp_path: Path) -> None:
     path.write_text((CONFIGS / "benchmark" / "a100.yaml").read_text(encoding="utf-8") + "fullgraph: false\n", "utf-8")
     with pytest.raises(ValueError, match="duplicate"):
         load_benchmark_config(path)
+
+
+def test_protocol_files_with_cuda_graphs() -> None:
+    """The protocols with the compiler settings of Niccolò differ from a100.yaml only in the settings of the compiler.
+
+    The fp16 variants differ from their protocol only in the precision, the H200 of Legion from the A100 only in the
+    dataset folder; the local trial with CUDA graphs only where the PC cannot do the same (no triton for Inductor).
+    """
+    a100, protocol = _protocol("a100"), _protocol("a100_cudagraphs")
+
+    assert protocol.model_dump() == {
+        **A100_PROTOCOL,
+        "inference_mode": True,
+        "cudnn_benchmark": True,
+        "inductor": NICCOLO_INDUCTOR,
+        "dynamo": {},  # inline_inbuilt_nn_modules does nothing in 2.14, a single input size needs no recompile_limit
+    }
+    assert _differences(protocol, a100) == {"inference_mode", "cudnn_benchmark", "inductor"}
+    assert _differences(_protocol("a100_cudagraphs_fp16"), protocol) == {"amp_dtype"}
+    assert _protocol("a100_cudagraphs_fp16").amp_dtype == "fp16"
+    assert _differences(_protocol("h200"), protocol) == {"dataset_dir"}
+    assert _protocol("h200").dataset_dir == "/home/tcentonze/coco"
+    assert _differences(_protocol("h200_fp16"), _protocol("h200")) == {"amp_dtype"}
+    assert _protocol("h200_fp16").amp_dtype == "fp16"
+    local = _protocol("local_cudagraphs")
+    assert _differences(local, protocol) == {
+        "dataset_dir",
+        "num_workers",
+        "warmup_iters",
+        "amp_dtype",
+        "compile_backend",
+        "inductor",
+    }
+    assert (local.compile_backend, local.inductor, local.amp_dtype) == ("cudagraphs", {}, None)
+
+
+@pytest.mark.skipif(Version(torch.__version__).release < (2, 14), reason="the new protocols are for PyTorch 2.14")
+@pytest.mark.parametrize("name", NEW_PROTOCOLS)
+def test_protocol_keys_exist_in_torch(name: str) -> None:
+    """Every setting of Inductor and Dynamo of the new protocols exists in the installed PyTorch (2.14)."""
+    protocol = _protocol(name)
+
+    with _compiler_settings(protocol):
+        assert torch._inductor.config.triton.cudagraphs is True
+        assert torch._inductor.config.alignment_asserts is False
+        assert torch.backends.cudnn.benchmark is True
+
+
+def test_compiler_settings_are_applied_and_restored() -> None:
+    """cuDNN autotuning and the settings of Inductor and Dynamo hold inside the context and are restored after it;
+    a setting that PyTorch does not have is an error.
+    """
+    config = _coco_mini_config(
+        cudnn_benchmark=True, inductor={"size_asserts": False}, dynamo={"suppress_errors": True}, check_data=False
+    )
+    before = torch.backends.cudnn.benchmark, torch._inductor.config.size_asserts, torch._dynamo.config.suppress_errors
+
+    with _compiler_settings(config):
+        inside = (
+            torch.backends.cudnn.benchmark,
+            torch._inductor.config.size_asserts,
+            torch._dynamo.config.suppress_errors,
+        )
+
+    assert inside == (True, False, True)
+    after = torch.backends.cudnn.benchmark, torch._inductor.config.size_asserts, torch._dynamo.config.suppress_errors
+    assert after == before
+    with pytest.raises(AttributeError), _compiler_settings(_coco_mini_config(inductor={"no_such_setting": 1})):
+        pass
+    assert torch.backends.cudnn.benchmark == before[0]
+
+
+def test_inference_context() -> None:
+    """``inference_mode`` or ``no_grad``, and autocast only when a precision is given."""
+    weight = torch.ones(2, 2)
+    with _inference_context(torch.device("cpu"), "bf16", inference_mode=True):
+        assert torch.is_inference_mode_enabled()
+        assert (torch.ones(1, 2) @ weight).dtype == torch.bfloat16
+    with _inference_context(torch.device("cpu"), None, inference_mode=False):
+        assert not torch.is_inference_mode_enabled() and not torch.is_grad_enabled()
+        assert (torch.ones(1, 2) @ weight).dtype == torch.float32
+
+
+@pytest.mark.gpu
+def test_inference_context_fp16() -> None:
+    """With ``"fp16"`` the matrix products run in fp16 under autocast."""
+    with _inference_context(torch.device("cuda"), "fp16", inference_mode=True):
+        assert (torch.ones(1, 2, device="cuda") @ torch.ones(2, 2, device="cuda")).dtype == torch.float16
 
 
 def _record(mean_ms: float, **changes: Any) -> dict[str, Any]:
@@ -409,8 +619,19 @@ def test_compare_results() -> None:
         ({"amp_dtype": None}, {}, "amp_dtype None instead of bf16 in job 1"),
         ({}, {"amp_dtype": None}, "amp_dtype None instead of bf16 in job 2"),
         ({"amp_dtype": None}, {"amp_dtype": None}, "amp_dtype None instead of bf16 in both jobs"),
+        ({"cudagraph_skips": 1}, {}, "CUDA graphs skipped in job 1"),
+        ({"cudagraph_skips": 2}, {"cudagraph_skips": 1}, "CUDA graphs skipped in both jobs"),
     ],
-    ids=["eager_1", "eager_2", "eager_both", "fp32_1", "fp32_2", "fp32_both"],
+    ids=[
+        "eager_1",
+        "eager_2",
+        "eager_both",
+        "fp32_1",
+        "fp32_2",
+        "fp32_both",
+        "cudagraph_skips_1",
+        "cudagraph_skips_both",
+    ],
 )
 def test_compare_results_fails_outside_the_protocol(
     first: dict[str, Any], second: dict[str, Any], expected: str
@@ -420,11 +641,16 @@ def test_compare_results_fails_outside_the_protocol(
 
 
 def test_compare_results_follows_the_precision_of_the_protocol() -> None:
-    """fp32 is right when the protocol asks for it (GTX 1650), and two jobs with different protocols still differ."""
+    """fp32 is right when the protocol asks for it (GTX 1650), and so is fp16; two jobs with different protocols still
+    differ. A record of the jobs before the CUDA events and the CUDA graphs has no ``cudagraph_skips``: still valid.
+    """
     fp32 = {"amp_dtype": None, "protocol": {"amp_dtype": None}}
+    fp16 = {"amp_dtype": "fp16", "protocol": {"amp_dtype": "fp16"}}
 
     assert compare_results(_record(10.0, **fp32), _record(10.0, **fp32)) == []
+    assert compare_results(_record(10.0, **fp16), _record(10.0, **fp16)) == []
     assert compare_results(_record(10.0), _record(10.0, **fp32)) == ["amp_dtype differs: bf16 vs None"]
+    assert compare_results(_record(10.0), _record(10.0, cudagraph_skips=0)) == []
 
 
 def test_compare_command(tmp_path: Path) -> None:
@@ -436,6 +662,8 @@ def test_compare_command(tmp_path: Path) -> None:
             (tmp_path / job / f"{name}.json").write_text(json.dumps(_record(mean)), encoding="utf-8")
         (tmp_path / job / "eager.json").write_text(json.dumps(_record(10.0, compiled=False)), encoding="utf-8")
         (tmp_path / job / "fp32.json").write_text(json.dumps(_record(10.0, amp_dtype=None)), encoding="utf-8")
+        half = _record(10.0, amp_dtype="fp16", protocol={"amp_dtype": "fp16"}, latency_cuda_events_ms={"mean": 9.5})
+        (tmp_path / job / "half.json").write_text(json.dumps(half), encoding="utf-8")
 
     run = subprocess.run(
         [sys.executable, str(BENCHMARK_SCRIPT), "compare", str(tmp_path / "job1"), str(tmp_path / "job2")],
@@ -445,9 +673,10 @@ def test_compare_command(tmp_path: Path) -> None:
 
     assert run.returncode == 1, run.stderr
     lines = run.stdout.splitlines()
-    names = ("stable", "unstable", "eager", "fp32")
+    names = ("stable", "unstable", "eager", "fp32", "half")
     rows = {line.split()[0]: line for line in lines if line.startswith(names) and ("PASS" in line or "FAIL" in line)}
-    assert "compiled" in lines[0] and "amp" in lines[0]
+    assert "compiled" in lines[0] and "amp" in lines[0] and "ev (1)" in lines[0]
+    assert rows["half"].endswith("PASS") and "fp16/fp16" in rows["half"] and " 9.500 " in rows["half"]
     assert rows["stable"].endswith("PASS") and "yes/yes" in rows["stable"] and "bf16/bf16" in rows["stable"]
     assert "FAIL: mean latency differs by 3.0%" in rows["unstable"]
     assert "no/no" in rows["eager"] and "FAIL: not compiled in both jobs" in rows["eager"]
@@ -455,9 +684,9 @@ def test_compare_command(tmp_path: Path) -> None:
     assert run.stdout.strip().endswith("step 13: FAIL")
 
 
-def _coco_mini_config(**changes: Any) -> BenchmarkConfig:
-    """Return a short run on the CPU over coco_mini, with graph capture and fullgraph."""
-    if not COCO_MINI.exists():
+def _coco_mini_config(*, check_data: bool = True, **changes: Any) -> BenchmarkConfig:
+    """Return a short run on the CPU over coco_mini, with graph capture and fullgraph, and PyTorch's defaults."""
+    if check_data and not COCO_MINI.exists():
         pytest.skip(f"{COCO_MINI} not found")
     return BenchmarkConfig(
         **{
@@ -467,10 +696,14 @@ def _coco_mini_config(**changes: Any) -> BenchmarkConfig:
             "warmup_iters": 2,
             "device": "cpu",
             "amp_dtype": None,
+            "inference_mode": False,
+            "cudnn_benchmark": False,
             "compile": True,
             "compile_mode": "default",
             "compile_backend": "eager",
             "fullgraph": True,
+            "inductor": {},
+            "dynamo": {},
             **changes,
         }
     )
@@ -505,7 +738,58 @@ def test_run_on_coco_mini(source: dict[str, Any]) -> None:
     assert record["macs"]["other"] == 0 and record["params"] > 0
     assert record["model"]["attention"] == "sdpa" and record["model"]["resolution"] == 576
     assert record["protocol"]["compile_backend"] == "eager"
-    assert record["environment"]["git_commit"]
+    assert record["environment"]["git_commit"] and record["environment"]["node"]
+    # outside CUDA: no CUDA events, no GPU memory, no CUDA graphs
+    assert record["latency_cuda_events_ms"] is None and record["peak_memory_reserved_mib"] is None
+    assert record["cudagraph_skips"] == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "source",
+    [{"model_yaml": MODEL_YAMLS["eodt_selection"]}, {"model_yaml": MODEL_YAMLS["baseline_win"]}],
+    ids=["eodt_selection", "baseline_win"],
+)
+def test_run_with_cuda_graphs(source: dict[str, Any]) -> None:
+    """With CUDA graphs on the GPU the graphs are recorded and replayed, never skipped, and give the eager outputs.
+
+    Dynamo's ``cudagraphs`` backend uses the CUDA graph trees of Inductor without triton (missing on Windows): the
+    outputs of a replay overwrite the previous ones, and the top-Q imposed on the compiled model must reach the graph.
+    ``max_abs_diff_from_eager_fp32`` comes from a replay after the timing, the check with the same top-Q from three
+    calls (warm-up, recording, replay).
+    """
+    config = _coco_mini_config(
+        device="cuda",
+        num_images=5,
+        warmup_iters=5,
+        inference_mode=True,
+        cudnn_benchmark=True,
+        compile_backend="cudagraphs",
+    )
+
+    record = run_benchmark(config, **source)
+
+    no_difference = {"scores": 0.0, "boxes": 0.0}
+    assert record["compiled"] is True and record["fallback_errors"] == []
+    assert record["cudagraph_skips"] == 0
+    assert record["inductor_counters"]["cudagraph_recorded_non_static_inputs"] > 0  # a graph was recorded
+    assert record["max_abs_diff_from_eager_fp32"] == no_difference
+    assert record["same_top_q"]["compiled_vs_eager"] == no_difference
+    events, latency = record["latency_cuda_events_ms"], record["latency_ms"]
+    assert 0 < events["mean"] <= latency["mean"]  # the events are recorded inside the window of perf_counter
+    assert record["peak_memory_reserved_mib"] >= record["peak_memory_mib"] > 0
+
+
+@pytest.mark.gpu
+def test_run_in_fp16() -> None:
+    """A run in fp16 is measured in fp16, without fallback, and stays close to the eager fp32 model."""
+    record = run_benchmark(
+        _coco_mini_config(device="cuda", amp_dtype="fp16"), model_yaml=MODEL_YAMLS["eodt_selection"]
+    )
+
+    assert record["amp_dtype"] == "fp16" and record["compiled"] is True and record["fallback_errors"] == []
+    assert record["same_top_q"]["compiled_vs_eager"] == {"scores": 0.0, "boxes": 0.0}  # graph capture only
+    assert record["same_top_q"]["eager_vs_eager_fp32"]["scores"] < 0.05
 
 
 class _GraphBreak(nn.Module):
@@ -578,10 +862,14 @@ def _capture_only_protocol(tmp_path: Path) -> Path:
         "warmup_iters": 1,
         "device": "cpu",
         "amp_dtype": None,
+        "inference_mode": False,
+        "cudnn_benchmark": False,
         "compile": True,
         "compile_mode": "default",
         "compile_backend": "eager",
         "fullgraph": True,
+        "inductor": {},
+        "dynamo": {},
     }
     path = tmp_path / "capture_only.yaml"
     path.write_text(yaml.safe_dump(protocol), encoding="utf-8")
@@ -606,6 +894,21 @@ def test_diagnosis_runs_only_the_chosen_cases(tmp_path: Path) -> None:
     assert re.search(r"--- reparam_select \| bf16: ok in \d+\.\d s", run.stdout)
     assert re.search(r"--- reparam_chain_select \| fp32: ok in \d+\.\d s", run.stdout)
     assert "=== first_stage" not in run.stdout and "no index propagation: " not in run.stdout
+
+
+def test_diagnosis_original_c2f(tmp_path: Path) -> None:
+    """RF-DETR's ``C2f.forward`` before the fix (EODT_SPEC.md §8, point 9): Dynamo of PyTorch 2.6 compiles it into
+    another function, that of 2.14 into the same one. The fix stays: training and the first protocol use 2.6.
+    """
+    run = _run_diagnosis(tmp_path, "--cases", "c2f_original")
+
+    assert run.returncode == 0, run.stderr
+    diffs = re.findall(r"--- c2f_original \| (?:bf16|fp32): ok in \d+\.\d s max abs diff from eager (\S+)", run.stdout)
+    assert len(diffs) == 2
+    if Version(torch.__version__).release < (2, 14):
+        assert all(float(diff) > 0.1 for diff in diffs)  # the bottlenecks read the same input: wrong outputs
+    else:
+        assert all(float(diff) == 0 for diff in diffs)
 
 
 def test_diagnosis_rejects_an_unknown_case(tmp_path: Path) -> None:

@@ -6,10 +6,13 @@
 WORK_DIR=/leonardo_work/IscrC_EoDT/tcentonz
 CODE_DIR=$WORK_DIR/rf-detr-eodt
 
-module load python cuda
+# Modules and venv: by default those of training and evaluation (PyTorch 2.6, requirements-eodt.txt). The latency
+# benchmark with PyTorch 2.14 sets EODT_VENV to its own venv and EODT_MODULES to python only: its wheels bring their
+# own CUDA libraries and triton its own ptxas, so the cuda module would only add the system's ones to LD_LIBRARY_PATH.
+module load ${EODT_MODULES:-python cuda}
 # The venv is on $FAST: on $WORK importing transformers (hundreds of small files) took ~3 min per process on a
 # compute node, on $FAST ~25 s (measured on 05/11/2026, EODT_SPEC.md §11).
-source /leonardo_scratch/fast/IscrC_EoDT/tcentonz/eodt-venv/bin/activate
+source ${EODT_VENV:-/leonardo_scratch/fast/IscrC_EoDT/tcentonz/eodt-venv}/bin/activate
 cd "$CODE_DIR"
 
 export HF_HOME=$WORK_DIR/hf_cache  # on $WORK, not on $HOME, which is small

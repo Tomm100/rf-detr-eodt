@@ -1,0 +1,36 @@
+# Latency protocol of EODT_SPEC.md §6 with the compiler settings of Niccolò: one A100 of Leonardo on a reserved node
+# (scripts/leonardo/benchmark.sh with PROTOCOL=configs/benchmark/a100_cudagraphs.yaml, or benchmark_debug.sh).
+# It differs from a100.yaml only in the settings of the compiler: CUDA graphs through Inductor, combo kernels, no
+# runtime asserts in Inductor's wrapper, cuDNN autotuning and torch.inference_mode. Only for the environment of the
+# benchmark, PyTorch 2.14.1 + cu126 (requirements-benchmark.txt): PyTorch 2.6 has no alignment_asserts and
+# scalar_asserts, and an unknown key is an error.
+# Read by rfdetr.models.eodt.benchmark.load_benchmark_config: every key is required, an unknown one is an error.
+#
+# Timed: the inference forward only (export()), from a preprocessed image already on the GPU to the boxes and logits
+# of the last L2 block or decoder layer; preprocessing, copy to the GPU and PostProcess are not timed.
+
+dataset_dir: /leonardo_scratch/fast/IscrC_EoDT/coco  # val2017 through the evaluation pipeline
+num_images: null  # all the 5000 images of val2017, batch 1
+num_workers: 7  # image loading, outside the timer
+warmup_iters: 500  # after the first call; with CUDA graphs the graph is recorded in the first calls of the warm-up
+device: cuda
+amp_dtype: bf16  # bf16 autocast, as in training; fp32 (recorded) if a model does not support it
+inference_mode: true  # torch.inference_mode, as Niccolò
+cudnn_benchmark: true  # cuDNN tries its algorithms for the convolutions (patch embedding, projector of RF-DETR)
+compile: true  # torch.compile; eager (recorded) if a model does not compile
+compile_mode: default  # CUDA graphs come from inductor below, not from the mode
+compile_backend: inductor
+fullgraph: true  # a graph break is an error, not a hidden slowdown
+inductor:  # torch._inductor.config.patch, the settings of Niccolò
+  triton.cudagraphs: true  # CUDA graphs: one launch per forward instead of one per kernel
+  cpp_wrapper: false  # the default, written as in Niccolò's settings
+  combo_kernels: true  # independent kernels fused into one launch
+  combo_kernel_allow_mixed_sizes: 0
+  size_asserts: false  # no checks of sizes, alignment and scalars in the Python wrapper of the compiled graph
+  alignment_asserts: false
+  scalar_asserts: false
+# torch._dynamo.config.patch. Niccolò's inline_inbuilt_nn_modules: false is not used: in PyTorch 2.14 it is
+# deprecated and does nothing. recompile_limit and accumulated_recompile_limit are not raised: they serve inputs of many
+# sizes, while here there is one (dynamic=False); a recompilation would be a problem to see, not to allow. For the same
+# reason the warm-up is warmup_iters forward passes, not two passes over all the images.
+dynamo: {}

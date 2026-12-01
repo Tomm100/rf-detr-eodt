@@ -1,0 +1,20 @@
+# Dipendenze dell'ambiente del benchmark di latenza (EODT_SPEC.md §6), separato da quello del training.
+# Uguali a requirements-eodt.in tranne PyTorch: 2.14.1 con CUDA 12.6 (cu126), la più recente con build CUDA 12
+# (il driver di Leonardo, 535, arriva a CUDA 12.2), e la torchvision abbinata. Le altre versioni restano quelle di
+# requirements-eodt.txt: prima del compile si copia requirements-eodt.txt in requirements-benchmark.txt, che uv usa come
+# preferenze:
+#    python -m uv pip compile pyproject.toml requirements-benchmark.in --extra train --universal --python-version 3.11 \
+#        --extra-index-url https://download.pytorch.org/whl/cu126 --index-strategy unsafe-best-match \
+#        -o requirements-benchmark.txt
+torch==2.14.1+cu126
+torchvision==0.29.1+cu126
+transformers==5.17.0
+pytorch-lightning==2.6.6
+torchmetrics==1.8.2
+timm
+wandb
+tensorboard
+# Test (configurazione pytest della repo: --doctest-plus)
+pytest
+pytest-doctestplus
+pytest-timeout
