@@ -6,7 +6,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
-#SBATCH --time=TO_BE_SET
+#SBATCH --time=03:00:00
 #SBATCH --output=/home/tcentonze/runs/slurm/%x-%j.out
 #
 # Latency benchmark of EODT_SPEC.md §6 on one H200 of Legion, with the compiler settings of Niccolò
@@ -24,9 +24,11 @@
 # other GPUs share memory bandwidth and PCIe: the measures can be noisier than on Leonardo's reserved node, and the
 # test of step 13 (two jobs, mean latencies within 2%) measures it.
 #
-# Time limit: TO_BE_SET, to be fixed after the job of scripts/leonardo/benchmark_debug.sh with the real compilation
-# times with CUDA graphs (rough estimate: 1-1.5 hours for the 26 runs; the partition allows 1 day, but a short limit
-# enters the queue earlier).
+# Time limit: 3 hours, provisional, the same as scripts/leonardo/benchmark.sh (rough estimate: 1-1.5 hours for the 26
+# runs). When the full benchmark on the A100 with the new protocol (job 65831105) gives the real times, lower it on the
+# job waiting in the queue, since a shorter limit enters the queue earlier (the partition allows 1 day):
+#
+#   scontrol update JobId=<job id> TimeLimit=<hh:mm:ss>
 #
 # The records go to ~/runs/benchmark/<job id>/<model>.json; the test of step 13 compares two jobs:
 #

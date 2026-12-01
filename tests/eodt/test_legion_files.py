@@ -5,7 +5,7 @@
 
 The jobs run only on Legion; on the PC these tests check that:
 - ``benchmark.sh`` asks for one H200 of the shared node with its share of cores and memory (no --exclusive, no
-  --account), leaves the time limit to be set, prints GPU, CUDA libraries and gcc, and measures the same models of
+  --account), with a provisional time limit of 3 hours, prints GPU, CUDA libraries and gcc, and measures the same models of
   ``scripts/leonardo/benchmark.sh`` with ``h200.yaml``, plus the two runs in ``h200_fp16.yaml``;
 - ``env.sh`` loads gcc from the module of the cluster and activates the conda environment in the home without the
   initialization of the shell, with the caches of the offline jobs;
@@ -40,13 +40,14 @@ def _read(name: str) -> str:
 
 
 def test_benchmark_job_resources() -> None:
-    """One H200 of the shared node with 16 logical CPUs (8 physical cores) and 64 GB, the time limit still to be set."""
+    """One H200 of the shared node with 16 logical CPUs (8 physical cores), 64 GB and a provisional limit of 3 hours."""
     script = _read("benchmark.sh")
 
     assert "#SBATCH --partition=gpu_h200\n" in script
     for option in ("--nodes=1", "--ntasks=1", "--gres=gpu:1", "--cpus-per-task=16", "--mem=64G"):
         assert f"#SBATCH {option}\n" in script, option
-    assert "#SBATCH --time=TO_BE_SET\n" in script  # sbatch refuses it until the debug job gives the real times
+    # provisional, as Leonardo's full job: lowered with scontrol update once the A100 job gives the real times
+    assert "#SBATCH --time=03:00:00\n" in script and "scontrol update JobId=" in script
     assert "#SBATCH --exclusive" not in script and "#SBATCH --account" not in script
     assert "#SBATCH --output=/home/tcentonze/runs/slurm/%x-%j.out\n" in script
     assert 'RUN=(srun --cpus-per-task="$SLURM_CPUS_PER_TASK" python scripts/eodt/benchmark.py run)' in script
