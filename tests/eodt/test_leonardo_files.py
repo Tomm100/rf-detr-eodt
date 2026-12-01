@@ -16,8 +16,9 @@ The jobs run only on Leonardo; on the PC these tests check that:
   (Hugging Face), and its Python code downloads them and then loads them without internet;
 - ``benchmark.sh`` (step 13) measures EoDT, the rings of the baseline and RF-DETR's published checkpoints with the
   A100 protocol on a reserved node, and ``prepare_offline.sh`` downloads those checkpoints;
-- ``eval_published.sh`` evaluates the published Medium and the trained baseline in the debug queue, on one GPU and
-  within 30 minutes, with a YAML file of ``configs/eval/`` whose checkpoint ``prepare_offline.sh`` downloads;
+- ``eval_published.sh`` evaluates the models of the YAML file of ``configs/eval/`` given as argument, in the debug
+  queue, on one GPU and within 30 minutes, from the published checkpoints that ``prepare_offline.sh`` downloads or
+  from the ``last_ema.pth`` of our runs;
 - the shell scripts have Unix line endings.
 """
 
@@ -238,28 +239,49 @@ def test_benchmark_job() -> None:
 
 
 def test_eval_published_job() -> None:
-    """eval_published.sh runs in the debug queue (1 GPU, at most 30 minutes) on configs/eval/rfdetr_medium_val2017.yaml.
+    """eval_published.sh runs a YAML file of configs/eval/, given as argument, in the debug queue (1 GPU, ≤ 30 min).
 
-    The published Medium comes from RF_HOME, where prepare_offline.sh downloads every published checkpoint; the
-    trained baseline from the output_dir of its run.
+    Its usage comment lists every YAML file for Leonardo in configs/eval/ (all but the local ones). The published
+    checkpoints come from RF_HOME, where prepare_offline.sh downloads every published checkpoint; a trained model from
+    the last_ema.pth in the output_dir of its run.
     """
     script = (ROOT / "scripts" / "leonardo" / "eval_published.sh").read_text(encoding="utf-8")
     time = re.search(r"#SBATCH --time=(\d+):(\d+):(\d+)", script)
-    config = re.search(r"CONFIG=(\S+)", script)
+    usage = re.findall(r"#   sbatch scripts/leonardo/eval_published.sh (\S+)", script)
+    leonardo_yamls = sorted(
+        f"configs/eval/{path.name}" for path in (CONFIGS / "eval").glob("*.yaml") if not path.stem.endswith("_local")
+    )
 
     assert "#SBATCH --qos=boost_qos_dbg" in script and "#SBATCH --gres=gpu:1" in script
     assert "#SBATCH --nodes=1" in script and "#SBATCH --cpus-per-task=8" in script
     assert time is not None and int(time[1]) * 60 + int(time[2]) <= 30
-    assert config is not None and config[1] == "configs/eval/rfdetr_medium_val2017.yaml"
-    assert "srun python scripts/eodt/evaluate_published.py $CONFIG" in script
-    content = yaml.safe_load((ROOT / config[1]).read_text(encoding="utf-8"))
-    assert content["devices"] == 1 and content["num_workers"] <= 7  # one of the 8 cores for the main process
-    assert "medium" in PUBLISHED and {model["published"] for model in content["models"]} >= {"medium"}
+    assert "CONFIG=$1" in script and 'srun python scripts/eodt/evaluate_published.py "$CONFIG"' in script
+    assert sorted(usage) == leonardo_yamls
     prepare = (ROOT / "scripts" / "leonardo" / "prepare_offline.sh").read_text(encoding="utf-8")
     assert "for name in PUBLISHED:" in prepare
-    for model in content["models"]:
-        if model["checkpoint"] is not None:
-            assert model["checkpoint"].startswith(f"{RUNS}/{Path(model['experiment_yaml']).stem}/")
+    for path in leonardo_yamls:
+        content = yaml.safe_load((ROOT / path).read_text(encoding="utf-8"))
+        assert content["devices"] == 1 and content["num_workers"] <= 7, path  # one of the 8 cores for the main process
+        for model in content["models"]:
+            if model["published"] is not None:
+                assert model["published"] in PUBLISHED, path
+            else:
+                assert model["checkpoint"] == f"{RUNS}/{Path(model['experiment_yaml']).stem}/last_ema.pth", path
+
+
+def test_eval_published_job_needs_its_yaml() -> None:
+    """Without the YAML file as argument eval_published.sh stops with its usage, before touching the environment.
+
+    Checked on the text: on Windows the ``bash`` on the PATH can be WSL's, which does not see this folder.
+    """
+    script = (ROOT / "scripts" / "leonardo" / "eval_published.sh").read_text(encoding="utf-8")
+    guard = (
+        'if [ $# -ne 1 ]; then\n    echo "usage: sbatch scripts/leonardo/eval_published.sh configs/eval/<file>.yaml" >&2\n'
+        "    exit 2\nfi\nCONFIG=$1\n"
+    )
+
+    assert guard in script
+    assert script.index(guard) < script.index("source ") < script.index("srun ")
 
 
 def test_scripts_have_unix_line_endings() -> None:

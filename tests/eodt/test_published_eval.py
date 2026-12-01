@@ -15,6 +15,7 @@ Checked without a GPU and without downloading weights:
 
 from __future__ import annotations
 
+import importlib.util
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,21 @@ LEONARDO_YAML = EVAL_DIR / "rfdetr_medium_val2017.yaml"
 LOCAL_YAML = EVAL_DIR / "rfdetr_medium_coco_mini_local.yaml"
 RUN_YAML = ROOT / "configs" / "baseline" / "baseline_medium_win_lrcd1.yaml"
 COCO_MINI = Path("C:/dev/tesi/data/coco_mini")  # 20 val2017 images (see CLAUDE.md)
+# the jobs that evaluate the main runs again, one YAML file of configs/eval/ each
+RUN_GROUPS = {
+    "runs_vits": [
+        "eodt_vits_576_l2-3_selection",
+        "eodt_vits_576_l2-3_selection_lrcd1",
+        "eodt_vits_576_l2-3_learned_lrcd1",
+        "baseline_medium_win",
+    ],
+    "runs_vitl": [
+        "eodt_vitl_576_l2-4_selection_lrcd1",
+        "baseline_vitl_576_maxdec_lrcd1",
+        "baseline_vitl_576_2xldec_lrcd1",
+    ],
+    "runs_upperbound": ["rfdetr_table7_2xl_upperbound", "rfdetr_table7_max_upperbound"],
+}
 needs_coco_mini = pytest.mark.skipif(not COCO_MINI.exists(), reason=f"{COCO_MINI} not found")
 
 
@@ -90,6 +106,47 @@ def test_local_yaml() -> None:
     assert {key for key in leonardo if local[key] != leonardo[key]} == {"dataset_dir", "num_workers", "models"}
     assert local["models"] == [{**leonardo["models"][0], "precisions": ["fp32"]}]
     load_eval_config(LOCAL_YAML)
+
+
+def test_yamls_of_the_runs() -> None:
+    """The three jobs cover the 9 main runs, each from the last_ema.pth of its run, in bf16 with maxDets 100.
+
+    baseline_medium_win_lrcd1 is already in rfdetr_medium_val2017.yaml (job 65532184). Data, workers and run_yaml are
+    those of that check.
+    """
+    check = load_eval_config(LEONARDO_YAML)
+    names = []
+    for group, expected in RUN_GROUPS.items():
+        config = load_eval_config(EVAL_DIR / f"{group}.yaml")
+
+        assert (config.run_yaml, config.dataset_dir) == (check.run_yaml, check.dataset_dir)
+        assert (config.devices, config.num_workers, config.official_max_dets) == (1, check.num_workers, [100])
+        assert [model.name for model in config.models] == expected, group
+        for model in config.models:
+            folder = "eodt" if model.name.startswith("eodt") else "baseline"
+            assert model.experiment_yaml == f"configs/{folder}/{model.name}.yaml"
+            output_dir = _content(ROOT / model.experiment_yaml)["model"]["train_config"]["init_args"]["output_dir"]
+            assert model.checkpoint == f"{output_dir}/last_ema.pth"
+            assert model.published is None and model.precisions == ["bf16"]
+        names += expected
+    assert len(names) == len(set(names)) == 9 and "baseline_medium_win_lrcd1" not in names
+
+
+@pytest.mark.parametrize("path", sorted(EVAL_DIR.glob("*.yaml")), ids=lambda path: path.stem)
+def test_every_model_is_evaluated_as_in_its_run(path: Path) -> None:
+    """A trained model has the evaluation settings of run_yaml in its own YAML, and is evaluated in the run's precision.
+
+    So one run_yaml per file evaluates every run as its own validation did; a future run with other settings fails here.
+    """
+    config = load_eval_config(path)
+    reference = load_configs(config.run_yaml)[1]
+    for model in config.models:
+        if model.experiment_yaml is None:
+            continue
+        run = load_configs(model.experiment_yaml)[1]
+        for key in (*published_eval._EVAL_SETTINGS, "eval_base_model", "eval_interval", "log_per_class_metrics"):
+            assert getattr(run, key) == getattr(reference, key), (model.name, key)
+        assert ("bf16" if run.amp_dtype == "bf16" else "fp32") in model.precisions, model.name
 
 
 @pytest.mark.parametrize(
@@ -344,3 +401,110 @@ def test_run_on_coco_mini_with_the_ground_truth(tmp_path: Path, monkeypatch: pyt
             assert result[protocol][key] == pytest.approx(1.0), (protocol, key)
     assert result["official_100"]["predictions_without_coco_category"] > 0  # logits of ids without a category
     assert record["protocol"]["eval_settings"]["eval_max_dets"] == 100
+
+
+def _local_config(models: list[dict[str, Any]]) -> EvalConfig:
+    """The local settings (coco_mini, no worker) with the run_yaml of Leonardo, maxDets 100, and the given models."""
+    content = _content(LOCAL_YAML)
+    assert content["run_yaml"] == _content(LEONARDO_YAML)["run_yaml"]
+    return EvalConfig(**{**content, "official_max_dets": [100], "models": models})
+
+
+def _trained_entry(name: str, checkpoint: Path) -> dict[str, Any]:
+    """A model of configs/eodt or configs/baseline from a checkpoint, in fp32: the GTX 1650 has no native bf16."""
+    folder = "eodt" if name.startswith("eodt") else "baseline"
+    return {
+        "name": name,
+        "published": None,
+        "experiment_yaml": f"configs/{folder}/{name}.yaml",
+        "checkpoint": str(checkpoint),
+        "precisions": ["fp32"],
+    }
+
+
+@needs_coco_mini
+@pytest.mark.parametrize(
+    "name",
+    [
+        "eodt_vits_576_l2-3_selection_lrcd1",
+        "eodt_vits_576_l2-3_learned_lrcd1",
+        pytest.param("rfdetr_table7_2xl_upperbound", marks=pytest.mark.gpu),  # slow on the CPU
+        pytest.param("rfdetr_table7_max_upperbound", marks=pytest.mark.gpu),
+    ],
+)
+def test_pipeline_of_a_run_without_trained_weights(tmp_path: Path, name: str) -> None:
+    """EoDT selection and learned and the upper bounds go through the whole evaluation of their job, on coco_mini.
+
+    The checkpoint holds the weights of a model just built from the YAML, so loading is strict as on Leonardo; the
+    metrics of an untrained model only have to be valid numbers. The input is the square of the model's resolution
+    (576, or 880 and 828 for the upper bounds), which comes from its model_config, not from run_yaml.
+    """
+    model_config = load_configs(f"configs/{'eodt' if name.startswith('eodt') else 'baseline'}/{name}.yaml")[0]
+    checkpoint = tmp_path / "last_ema.pth"
+    torch.save({"model": build_model_from_config(model_config).state_dict()}, checkpoint)
+
+    record = run_evaluation(_local_config([_trained_entry(name, checkpoint)]), tmp_path / "out" / f"{name}.json")
+
+    model = record["models"][name]
+    assert "error" not in model, model.get("error")
+    result = model["results"]["fp32"]
+    assert result["num_images"] == 20 and result["trainer_precision"] == "32-true"
+    assert result["input_shape"][-2:] == [model_config.resolution] * 2
+    assert model["model_config"]["resolution"] == model_config.resolution
+    for protocol in ("ours", "official_100"):
+        assert all(-1.0 <= value <= 1.0 for key, value in result[protocol].items() if key.startswith("mAP")), protocol
+    assert "official_500" not in result
+
+
+def _cli() -> Any:
+    """The module of scripts/eodt/evaluate_published.py."""
+    path = ROOT / "scripts" / "eodt" / "evaluate_published.py"
+    spec = importlib.util.spec_from_file_location("evaluate_published", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@needs_coco_mini
+def test_a_failed_model_does_not_stop_the_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A missing checkpoint is recorded as an error, the models before and after it are evaluated, and printed.
+
+    The check of the weights prints "ours" mAP 50:95 with 4 decimals, as val/mAP_50_95 in metrics.csv.
+    """
+    present = tmp_path / "present.pth"
+    torch.save({"model": {}, "epoch": 11}, present)
+    missing = tmp_path / "missing" / "last_ema.pth"
+    config = _local_config(
+        [
+            {**_trained_entry("baseline_medium_win_lrcd1", present), "name": "first"},
+            {**_trained_entry("baseline_medium_win_lrcd1", missing), "name": "second"},
+            {**_trained_entry("baseline_medium_win_lrcd1", present), "name": "third"},
+        ]
+    )
+    model_config = load_configs(RUN_YAML)[0]
+    datamodule = RFDETRDataModule(model_config, eval_train_config(config, "fp32", tmp_path))
+    datamodule.setup("validate")
+    targets = [
+        datamodule.transfer_batch_to_device(batch, torch.device("cpu"), 0)[1] for batch in datamodule.val_dataloader()
+    ]
+    real_build = published_eval.build_model_with_weights
+
+    def build(**source: Any) -> tuple[nn.Module, Any]:
+        if source["checkpoint"] == str(missing):
+            return real_build(**source)  # builds the baseline, then load_checkpoint fails
+        return _GroundTruthModel(targets, model_config.num_queries, model_config.num_classes + 1), model_config
+
+    monkeypatch.setattr(published_eval, "build_model_with_weights", build)
+
+    record = run_evaluation(config, tmp_path / "out" / "eval.json")
+    _cli().print_record(record)
+
+    assert record["models"]["second"]["error"].startswith("FileNotFoundError")
+    for name in ("first", "third"):
+        assert record["models"][name]["results"]["fp32"]["ours"]["mAP_50_95"] == pytest.approx(1.0)
+    printed = capsys.readouterr().out
+    assert "second                               ERROR FileNotFoundError" in printed
+    assert "first                                fp32           1.0000          1.0000" in printed

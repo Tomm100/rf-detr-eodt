@@ -1,0 +1,30 @@
+# Evaluation without training on COCO val2017 of the upper bounds of Table 7 trained with our recipe: 2XL
+# (880 px, patch 20) and Max (828 px, patch 12); the resolution comes from their model_config.
+# Each from the last_ema.pth of its run: the EMA weights evaluated after the last epoch, so "ours" must give
+# again the val/mAP_50_95 of the last epoch in the run's metrics.csv. Same code and protocols as
+# rfdetr_medium_val2017.yaml (commit 6b9341c9): our validation and RF-DETR's CocoEvaluator on the annotation
+# file.
+# baseline_medium_win_lrcd1 is in rfdetr_medium_val2017.yaml (job 65532184). On Leonardo:
+#
+#   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_upperbound.yaml
+#
+# Read by rfdetr.models.eodt.published_eval.load_eval_config: every key is required, an unknown one is an
+# error.
+
+# evaluation settings of our runs, the same in every run YAML (checked by tests/eodt/test_published_eval.py)
+run_yaml: configs/baseline/baseline_medium_win_lrcd1.yaml
+dataset_dir: /leonardo_scratch/fast/IscrC_EoDT/coco
+devices: 1  # debug queue, one A100
+num_workers: 7  # as in the runs: one core of the 8 left to the main process
+official_max_dets: [100]  # 500 changed nothing in job 65532184
+models:
+  - name: rfdetr_table7_2xl_upperbound
+    published: null
+    experiment_yaml: configs/baseline/rfdetr_table7_2xl_upperbound.yaml
+    checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/rfdetr_table7_2xl_upperbound/last_ema.pth
+    precisions: [bf16]  # as in the run
+  - name: rfdetr_table7_max_upperbound
+    published: null
+    experiment_yaml: configs/baseline/rfdetr_table7_max_upperbound.yaml
+    checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/rfdetr_table7_max_upperbound/last_ema.pth
+    precisions: [bf16]  # as in the run

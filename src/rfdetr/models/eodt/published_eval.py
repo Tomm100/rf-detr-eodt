@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import traceback
 import warnings
 from pathlib import Path
 from typing import Any, Literal
@@ -408,6 +409,10 @@ def evaluate_model(entry: EvalModel, config: EvalConfig, output_dir: str | Path)
 def run_evaluation(config: EvalConfig, output: str | Path) -> dict[str, Any]:
     """Evaluate every model of the configuration; the record is rewritten after each model, as a JSON file.
 
+    A model that fails (a checkpoint missing or that does not load strictly, for instance) gets ``{"error": ...}`` in
+    the record, with the traceback printed, and the next model is evaluated: one job evaluates several models, and a
+    failure must not cost the others.
+
     Args:
         config: The settings of the evaluation.
         output: The JSON file of the record.
@@ -427,6 +432,10 @@ def run_evaluation(config: EvalConfig, output: str | Path) -> dict[str, Any]:
         "environment": environment_info("cuda" if torch.cuda.is_available() else "cpu"),
     }
     for entry in config.models:
-        record["models"][entry.name] = evaluate_model(entry, config, output.parent)
+        try:
+            record["models"][entry.name] = evaluate_model(entry, config, output.parent)
+        except Exception as error:  # noqa: BLE001 - recorded, and the command exits with an error at the end
+            traceback.print_exc()
+            record["models"][entry.name] = {"error": f"{type(error).__name__}: {error}"}
         output.write_text(json.dumps(record, indent=2), encoding="utf-8")
     return record

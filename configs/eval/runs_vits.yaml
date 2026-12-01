@@ -1,0 +1,40 @@
+# Evaluation without training on COCO val2017 of the main runs on ViT-S at 576 px: EoDT selection with and
+# without the lr_component_decay^2 factor, EoDT learned (ablation) and the baseline with windows of step 10.
+# Each from the last_ema.pth of its run: the EMA weights evaluated after the last epoch, so "ours" must give
+# again the val/mAP_50_95 of the last epoch in the run's metrics.csv. Same code and protocols as
+# rfdetr_medium_val2017.yaml (commit 6b9341c9): our validation and RF-DETR's CocoEvaluator on the annotation
+# file.
+# baseline_medium_win_lrcd1 is in rfdetr_medium_val2017.yaml (job 65532184). On Leonardo:
+#
+#   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_vits.yaml
+#
+# Read by rfdetr.models.eodt.published_eval.load_eval_config: every key is required, an unknown one is an
+# error.
+
+# evaluation settings of our runs, the same in every run YAML (checked by tests/eodt/test_published_eval.py)
+run_yaml: configs/baseline/baseline_medium_win_lrcd1.yaml
+dataset_dir: /leonardo_scratch/fast/IscrC_EoDT/coco
+devices: 1  # debug queue, one A100
+num_workers: 7  # as in the runs: one core of the 8 left to the main process
+official_max_dets: [100]  # 500 changed nothing in job 65532184
+models:
+  - name: eodt_vits_576_l2-3_selection
+    published: null
+    experiment_yaml: configs/eodt/eodt_vits_576_l2-3_selection.yaml
+    checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/eodt_vits_576_l2-3_selection/last_ema.pth
+    precisions: [bf16]  # as in the run
+  - name: eodt_vits_576_l2-3_selection_lrcd1
+    published: null
+    experiment_yaml: configs/eodt/eodt_vits_576_l2-3_selection_lrcd1.yaml
+    checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/eodt_vits_576_l2-3_selection_lrcd1/last_ema.pth
+    precisions: [bf16]  # as in the run
+  - name: eodt_vits_576_l2-3_learned_lrcd1
+    published: null
+    experiment_yaml: configs/eodt/eodt_vits_576_l2-3_learned_lrcd1.yaml
+    checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/eodt_vits_576_l2-3_learned_lrcd1/last_ema.pth
+    precisions: [bf16]  # as in the run
+  - name: baseline_medium_win
+    published: null
+    experiment_yaml: configs/baseline/baseline_medium_win.yaml
+    checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/baseline_medium_win/last_ema.pth
+    precisions: [bf16]  # as in the run
