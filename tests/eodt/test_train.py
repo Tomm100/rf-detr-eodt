@@ -64,15 +64,19 @@ def test_bf16_must_be_resolved(eodt_yaml: Callable[..., Path]) -> None:
 def test_wandb_tags() -> None:
     """The tags are the type of run and the model: eodt for EoDTConfig, baseline for RF-DETR's configurations.
 
-    The upper bound of Table 7 adds upperbound, read from the class of its YAML files; the baseline does not.
+    The upper bound of Table 7 adds upperbound, read from the class of its YAML files; the baseline does not. A model
+    with more than one group of queries adds groupdetr: RF-DETR's own configurations have 13 by default.
     """
     assert wandb_tags(EoDTConfig(num_l2_blocks=3, query_mode="learned"), "run") == ["run", "eodt"]
-    assert wandb_tags(RFDETRMediumConfig(pretrain_weights=None), "test") == ["test", "baseline"]
+    assert wandb_tags(RFDETRMediumConfig(pretrain_weights=None), "test") == ["test", "baseline", "groupdetr"]
+    assert wandb_tags(RFDETRMediumConfig(pretrain_weights=None, group_detr=1), "test") == ["test", "baseline"]
     for name, tags in {
         "baseline_medium_win_lrcd1.yaml": ["run", "baseline"],
         "rfdetr_table7_2xl_upperbound.yaml": ["run", "baseline", "upperbound"],
         "rfdetr_table7_max_upperbound.yaml": ["run", "baseline", "upperbound"],
         "rfdetr_table7_max_upperbound_testjob.yaml": ["test", "baseline", "upperbound"],
+        "rfdetr_medium_gd13.yaml": ["run", "baseline", "groupdetr"],
+        "rfdetr_medium_gd13_testjob.yaml": ["test", "baseline", "groupdetr"],
     }.items():
         assert wandb_tags(load_configs(BASELINE_CONFIGS / name)[0], tags[0]) == tags, name
     with pytest.raises(ValueError, match="run_type"):

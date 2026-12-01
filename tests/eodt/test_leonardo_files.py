@@ -108,6 +108,7 @@ def _overfit_on_leonardo(run: str) -> dict[str, Any]:
             "baseline/baseline_vitl_576_2xldec_lrcd1_testjob.yaml",
             _test_job,
         ),
+        ("baseline/rfdetr_medium_gd13.yaml", "baseline/rfdetr_medium_gd13_testjob.yaml", _test_job),
     ],
     ids=[
         "learned_testjob",
@@ -121,6 +122,7 @@ def _overfit_on_leonardo(run: str) -> dict[str, Any]:
         "eodt_vitl_testjob",
         "baseline_vitl_maxdec_testjob",
         "baseline_vitl_2xldec_testjob",
+        "medium_gd13_testjob",
     ],
 )
 def test_derived_yaml_changes_only_listed_keys(
@@ -170,7 +172,8 @@ def test_prepare_offline_caches_dinov2() -> None:
 
     Its Python code runs here as on the login node, for ViT-S only: first with internet, then with
     ``HF_HUB_OFFLINE=1`` as on a compute node. The Hugging Face weights go through ``load_native_dinov2``, the loader of
-    the baseline, and so does DINOv2-B without registers of the upper bound of Table 7.
+    the baseline, and so do DINOv2-B without registers of the upper bound of Table 7 and DINOv2-S without registers of
+    RF-DETR Medium as published (rfdetr_medium_gd13.yaml).
     """
     script = (ROOT / "scripts" / "leonardo" / "prepare_offline.sh").read_text(encoding="utf-8")
     # the loop over the sizes and its Python code, between <<'EOF' and EOF
@@ -184,6 +187,7 @@ def test_prepare_offline_caches_dinov2() -> None:
     assert loop["sizes"].split() == ["small", "base", "large"]
     assert "load_native_dinov2(size)" in loop["code"]
     assert 'load_native_dinov2("base", registers=False)' in loop["code"]
+    assert 'load_native_dinov2("small", registers=False)' in loop["code"]
 
     for offline, state in (("0", "downloaded"), ("1", "loaded offline")):
         run = subprocess.run(
@@ -198,6 +202,7 @@ def test_prepare_offline_caches_dinov2() -> None:
         assert f"vit_small_patch14_reg4_dinov2: {state}" in lines
         assert f"facebook/dinov2-with-registers-small: {state}" in lines
         assert f"facebook/dinov2-base: {state}" in lines
+        assert f"facebook/dinov2-small: {state}" in lines
 
 
 def test_benchmark_job() -> None:

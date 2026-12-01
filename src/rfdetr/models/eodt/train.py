@@ -53,7 +53,7 @@ def wandb_tags(model_config: ModelConfig, run_type: RunType) -> list[str]:
     """Return the W&B tags of a run: its type (``"run"`` or ``"test"``) and its model (``"eodt"`` or ``"baseline"``).
 
     The upper bound of Table 7 (``UpperBoundConfig``, EODT_SPEC.md §10) is an RF-DETR as the baseline, with the
-    further tag ``"upperbound"``.
+    further tag ``"upperbound"``. A model trained with Group DETR (``group_detr > 1``) has the tag ``"groupdetr"``.
 
     Args:
         model_config: Model configuration; EoDT is an ``EoDTConfig``, the baseline any other ``ModelConfig``.
@@ -67,6 +67,8 @@ def wandb_tags(model_config: ModelConfig, run_type: RunType) -> list[str]:
     tags = [run_type, "eodt" if isinstance(model_config, EoDTConfig) else "baseline"]
     if isinstance(model_config, UpperBoundConfig):
         tags.append("upperbound")
+    if model_config.group_detr > 1:
+        tags.append("groupdetr")
     return tags
 
 

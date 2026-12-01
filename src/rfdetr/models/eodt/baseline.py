@@ -109,6 +109,23 @@ class UpperBoundConfig(BaselineConfig):
     encoder: Literal["dinov2_windowed_base"]  # type: ignore[assignment]
 
 
+class PublishedMediumConfig(BaselineConfig):
+    """Architecture configuration of RF-DETR Medium as published, trained with our recipe and Group DETR.
+
+    A check of our training, outside the rings of the baseline (§5): the fields are those of ``RFDETRMediumConfig``,
+    the model is built as the baseline's (:class:`BaselineConfig`), so the encoder starts from DINOv2-S resampled to
+    patch 16 (RF-DETR itself loads no DINOv2 weights at a patch other than 14), and the queries come in
+    ``group_detr`` groups during training, as in RF-DETR's own training. Evaluation and inference use the first group.
+
+    Attributes:
+        encoder: DINOv2-S without registers, as the published checkpoint.
+        group_detr: Number of query groups during training, written in the YAML file (RF-DETR's default is 13).
+    """
+
+    encoder: Literal["dinov2_windowed_small"]  # type: ignore[assignment]
+    group_detr: int  # type: ignore[assignment]
+
+
 class LinearProjector(nn.Module):
     """Projector of the baseline without RF-DETR's ``MultiScaleProjector`` (EODT_SPEC.md §5).
 

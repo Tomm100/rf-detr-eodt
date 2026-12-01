@@ -63,7 +63,9 @@
 #       sbatch -J $NAME --dependency=afterok:$J scripts/leonardo/train.sh $CONFIG --resume
 #   fi
 #
-# and the same with CONFIG=configs/baseline/rfdetr_table7_2xl_upperbound.yaml. A job that still reaches the time limit
+# and the same with CONFIG=configs/baseline/rfdetr_table7_2xl_upperbound.yaml, and for RF-DETR Medium as published
+# with Group DETR: the two test jobs with CONFIG=configs/baseline/rfdetr_medium_gd13_testjob.yaml, then the run with
+# CONFIG=configs/baseline/rfdetr_medium_gd13.yaml (after prepare_offline.sh, which caches facebook/dinov2-small). A job that still reaches the time limit
 # (TIMEOUT) loses the epoch in progress, and the jobs after it never start (afterok). Then:
 #   1. scancel the jobs of the chain still in the queue (squeue --me);
 #   2. take D, the epochs already done: the last epoch with validation metrics in metrics.csv of output_dir, + 1

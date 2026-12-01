@@ -132,6 +132,24 @@ def test_yamls_of_the_runs() -> None:
     assert len(names) == len(set(names)) == 9 and "baseline_medium_win_lrcd1" not in names
 
 
+def test_yaml_of_medium_gd13() -> None:
+    """RF-DETR Medium as published with Group DETR: from the last_ema.pth of its run, in bf16 with maxDets 100.
+
+    Data, workers and run_yaml are those of the other runs' jobs.
+    """
+    check = load_eval_config(EVAL_DIR / "runs_vits.yaml")
+    config = load_eval_config(EVAL_DIR / "runs_medium_gd13.yaml")
+
+    assert (config.run_yaml, config.dataset_dir) == (check.run_yaml, check.dataset_dir)
+    assert (config.devices, config.num_workers, config.official_max_dets) == (1, check.num_workers, [100])
+    (model,) = config.models
+    assert model.name == "rfdetr_medium_gd13" and model.experiment_yaml == "configs/baseline/rfdetr_medium_gd13.yaml"
+    output_dir = _content(ROOT / model.experiment_yaml)["model"]["train_config"]["init_args"]["output_dir"]
+    assert model.checkpoint == f"{output_dir}/last_ema.pth"
+    assert model.published is None and model.precisions == ["bf16"]
+    assert load_configs(model.experiment_yaml)[0].group_detr == 13
+
+
 @pytest.mark.parametrize("path", sorted(EVAL_DIR.glob("*.yaml")), ids=lambda path: path.stem)
 def test_every_model_is_evaluated_as_in_its_run(path: Path) -> None:
     """A trained model has the evaluation settings of run_yaml in its own YAML, and is evaluated in the run's precision.

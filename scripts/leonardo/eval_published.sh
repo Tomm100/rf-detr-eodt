@@ -18,14 +18,15 @@
 #   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_vits.yaml
 #   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_vitl.yaml
 #   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_upperbound.yaml
+#   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_medium_gd13.yaml
 #
 # The record goes to runs/eval_published/<job id>/<YAML name>.json, the tables to the SLURM output. A model that fails
 # is recorded with its error, the others are still evaluated, and the job ends with an error.
 # Time limit: each model takes a pass over the 5000 images and its evaluations, after about a minute of start-up.
 # Estimated from the time per training step of the runs (the forward of the evaluation about 1/3 of a step), plus
 # ~1.5 min of metrics and ~1 min to build each model: rfdetr_medium_val2017 (3 passes) ~15 min, runs_vits (4 ViT-S)
-# ~12-15 min, runs_vitl (3 ViT-L) ~13-16 min, runs_upperbound (2XL at 880, Max at 828) ~9-12 min. All within the 30 of
-# the debug queue.
+# ~12-15 min, runs_vitl (3 ViT-L) ~13-16 min, runs_upperbound (2XL at 880, Max at 828) ~9-12 min, runs_medium_gd13 (one Medium,
+# first group only) ~4-5 min. All within the 30 of the debug queue.
 set -eo pipefail
 if [ $# -ne 1 ]; then
     echo "usage: sbatch scripts/leonardo/eval_published.sh configs/eval/<file>.yaml" >&2

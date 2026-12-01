@@ -6,7 +6,8 @@
 #
 # It downloads the DINOv2 weights of the three sizes into HF_HOME, for EoDT (timm) and for the baseline (Hugging Face
 # facebook/dinov2-with-registers-*, read by RF-DETR's loader, EODT_SPEC.md §8 point 4), and DINOv2-B without registers
-# for the upper bound of Table 7 (facebook/dinov2-base, §10), checks that they load without internet as on the
+# for the upper bound of Table 7 (facebook/dinov2-base, §10), DINOv2-S without registers for RF-DETR Medium as
+# published with Group DETR (facebook/dinov2-small, configs/baseline/rfdetr_medium_gd13.yaml), checks that they load without internet as on the
 # compute nodes, downloads RF-DETR's published checkpoints of the latency benchmark into RF_HOME and checks their MD5,
 # checks that COCO and coco_mini are in place and creates the folder of the SLURM logs.
 set -eo pipefail
@@ -33,6 +34,8 @@ for size in sys.argv[1:]:
     print(f"facebook/dinov2-with-registers-{size}: {state}")
 load_native_dinov2("base", registers=False)  # upper bound of Table 7: DINOv2-B without registers
 print(f"facebook/dinov2-base: {state}")
+load_native_dinov2("small", registers=False)  # RF-DETR Medium as published: DINOv2-S without registers
+print(f"facebook/dinov2-small: {state}")
 EOF
 done
 
