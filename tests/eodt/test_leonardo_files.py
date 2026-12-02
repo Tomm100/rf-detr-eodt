@@ -112,6 +112,11 @@ def _overfit_on_leonardo(run: str) -> dict[str, Any]:
             _test_job,
         ),
         ("baseline/rfdetr_medium_gd13.yaml", "baseline/rfdetr_medium_gd13_testjob.yaml", _test_job),
+        (
+            "eodt/eodt_vitl_576_l2-4_learned_lrcd1.yaml",
+            "eodt/eodt_vitl_576_l2-4_learned_lrcd1_testjob.yaml",
+            _test_job,
+        ),
     ],
     ids=[
         "learned_testjob",
@@ -126,6 +131,7 @@ def _overfit_on_leonardo(run: str) -> dict[str, Any]:
         "baseline_vitl_maxdec_testjob",
         "baseline_vitl_2xldec_testjob",
         "medium_gd13_testjob",
+        "eodt_vitl_learned_testjob",
     ],
 )
 def test_derived_yaml_changes_only_listed_keys(

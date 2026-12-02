@@ -6,6 +6,8 @@
 Decided on 14/11/2026 (EODT_SPEC.md §0, "Scaling"). These tests check, key by key, that:
 - EoDT-L and EoDT-S ``learned`` have the model of their reference file (the benchmark's EoDT-L, the ``learned`` run of
   step 6) and the training of ``eodt_vits_576_l2-3_selection_lrcd1.yaml`` but output directory and W&B run;
+- EoDT-L ``learned`` (ablation of EoDT-L, recipe lrcd1) is EoDT-L ``selection`` but ``query_mode``, output directory and
+  W&B run;
 - the baselines on ViT-L (decoders of the Max and of the 2XL) and on ViT-B have the model of
   ``baseline_medium_win_lrcd1.yaml`` with the encoder and ``out_feature_indexes`` of the decision and the windows and
   decoder of the Table 7 file, and the training of ``baseline_medium_win_lrcd1.yaml`` (``baseline_medium_win.yaml``
@@ -69,6 +71,22 @@ def test_eodt_model_of_reference_and_recipe_lrcd1(name: str, reference: str) -> 
 
     model_config, train_config = load_configs(CONFIGS / name)
     assert type(model_config) is EoDTConfig
+    assert train_config.lr_component_decay == 1.0
+
+
+def test_vitl_learned_differs_from_selection_only_in_query_mode_and_names() -> None:
+    """EoDT-L learned is the file of EoDT-L selection with query_mode learned, its own output_dir and W&B run."""
+    name = "eodt/eodt_vitl_576_l2-4_learned_lrcd1.yaml"
+    content, selection = _read(name), _read("eodt/eodt_vitl_576_l2-4_selection_lrcd1.yaml")
+
+    for section in ("model_config", "train_config"):
+        assert content[section]["class_path"] == selection[section]["class_path"]
+    model_changes = _changed(selection["model_config"]["init_args"], content["model_config"]["init_args"])
+    assert model_changes == {"query_mode": "learned"}
+    assert _changed(selection["train_config"]["init_args"], content["train_config"]["init_args"]) == _own_run(name)
+
+    model_config, train_config = load_configs(CONFIGS / name)
+    assert type(model_config) is EoDTConfig and model_config.query_mode == "learned"
     assert train_config.lr_component_decay == 1.0
 
 
