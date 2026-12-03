@@ -6,7 +6,8 @@
 The jobs run only on Legion; on the PC these tests check that:
 - ``benchmark.sh`` asks for one H200 of the shared node with its share of cores and memory (no --exclusive, no
   --account), with a provisional time limit of 3 hours, prints GPU, CUDA libraries and gcc, and measures the same models of
-  ``scripts/leonardo/benchmark.sh`` with ``h200.yaml``, plus the two runs in ``h200_fp16.yaml``;
+  ``scripts/leonardo/benchmark.sh`` with ``h200.yaml``, plus the two runs in ``h200_fp16.yaml``; given YAML files as
+  arguments, it measures only those;
 - ``env.sh`` loads gcc from the module of the cluster and activates the conda environment in the home without the
   initialization of the shell, with the caches of the offline jobs;
 - ``prepare_offline.sh`` puts in the cache the same DINOv2 weights as Leonardo's (its Python code runs here for ViT-S,
@@ -24,7 +25,7 @@ from pathlib import Path
 
 from rfdetr.models.eodt import load_configs
 
-from tests.eodt.test_leonardo_files import FP16_MODELS, benchmark_lists
+from tests.eodt.test_leonardo_files import FP16_MODELS, benchmark_lists, list_branch
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGION = ROOT / "scripts" / "legion"
@@ -70,6 +71,25 @@ def test_benchmark_job_models() -> None:
     start = script.index("srun")
     for command in ("nvidia-smi", "python scripts/eodt/cuda_env.py", "which gcc", "gcc --version"):
         assert script.index(command) < start, command
+
+
+def test_benchmark_job_with_a_list() -> None:
+    """Given YAML files, benchmark.sh checks that they exist before using the GPU and measures only those with h200.yaml.
+
+    No published checkpoints and no fp16; the usage example passes a short time limit and its YAML files exist.
+    """
+    script = _read("benchmark.sh")
+    body = list_branch(script)
+    usage = re.findall(r"^#   sbatch --time=\S+ scripts/legion/benchmark.sh (\S.*)$", script, flags=re.M)
+
+    assert script.index('[ -f "$yaml" ] || {') < script.index("nvidia-smi") < script.index("if [ $# -gt 0 ]")
+    assert script.index("if [ $# -gt 0 ]") < script.index("for yaml in $MODELS $UNTRAINED")
+    assert 'for yaml in "$@"; do' in body and body.rstrip().endswith("exit 0")
+    assert '"${RUN[@]}" $PROTOCOL --model "$yaml"' in body
+    assert "FP16" not in body and "--published" not in body
+    assert len(usage) == 1
+    for path in usage[0].split():
+        load_configs(ROOT / path)
 
 
 def test_env() -> None:

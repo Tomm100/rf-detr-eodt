@@ -29,6 +29,11 @@ Covers:
 - The architectures XL, 2XL and Max of RF-DETR's Table 7 hold the values of the table and give the parameters and the
   GFLOPs of the paper (Appendix E), from which their decoder was inferred; the same numbers on the Medium calibrate
   the comparison.
+- EoDT for the latency only at other inputs and sizes (on ViT-B and ViT-L, ``selection`` and ``learned``: the input of
+  the 2XL, 880 px at patch 20, and the latency map, one factor at a time) copies its 576 px YAML with only the fields of its
+  factor and a coherent ``positional_encoding_size``, within the constraints of EoDT; at patch 14 and 20 the backbone
+  holds the pretrained DINOv2 resampled as timm does, and the evaluation pipeline gives the input of the model. Built
+  from their YAML by the test of every model of the benchmark, where the selection picks Q distinct patches.
 """
 
 import importlib.util
@@ -40,12 +45,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import timm
 import torch
 import torch._dynamo.config
 import torch._inductor.config
 import torch.nn.functional as F  # noqa: N812
 import yaml
 from packaging.version import Version
+from timm.layers import resample_abs_pos_embed, resample_patch_embed
 from torch import Tensor, nn
 
 from rfdetr.config import RFDETRMediumConfig
@@ -66,6 +73,7 @@ from rfdetr.models.eodt.benchmark import (
     measure_latency,
     published_config,
     run_benchmark,
+    val_images,
 )
 from rfdetr.models.lwdetr import build_model_from_config
 from rfdetr.models.weights import load_pretrain_weights
@@ -86,6 +94,38 @@ MODEL_YAMLS = {
     "baseline_nowin": CONFIGS / "baseline" / "baseline_medium_nowin.yaml",
     "baseline_nowin_noproj": CONFIGS / "baseline" / "baseline_medium_nowin_noproj.yaml",
 }
+
+
+def _latency_only_eodt() -> dict[str, tuple[str, dict[str, int]]]:
+    """EoDT for the latency only at other inputs and sizes: file name -> (576 px file it copies, model fields changed).
+
+    On ViT-L (L2 = 4) and ViT-B (L2 = 3), with selection and learned queries: the input of the 2XL of Table 7 (880 px,
+    patch 20) and the latency map, one factor at a time: L2, number of queries, resolution at patch 16, the same 1296
+    tokens (36 x 36) at patch 14 and 20, whose positional_encoding_size stays the 36 of 576 px.
+    """
+    files = {}
+    for vit, l2, l2_map in (("vitl", 4, (2, 3, 6)), ("vitb", 3, (2, 4, 6))):
+        for mode in ("selection", "learned"):
+            base = f"eodt_{vit}_576_l2-{l2}_{mode}"
+            files[f"eodt_{vit}_880p20_l2-{l2}_{mode}"] = (
+                base,
+                {"resolution": 880, "patch_size": 20, "positional_encoding_size": 44},
+            )
+            for value in l2_map:
+                files[f"eodt_{vit}_576_l2-{value}_{mode}"] = (base, {"num_l2_blocks": value})
+            for value in (100, 200, 250):
+                files[f"eodt_{vit}_576_l2-{l2}_q{value}_{mode}"] = (base, {"num_queries": value})
+            for value in (512, 640, 704):
+                files[f"eodt_{vit}_{value}_l2-{l2}_{mode}"] = (
+                    base,
+                    {"resolution": value, "positional_encoding_size": value // 16},
+                )
+            for value, patch in ((504, 14), (720, 20)):
+                files[f"eodt_{vit}_{value}p{patch}_l2-{l2}_{mode}"] = (base, {"resolution": value, "patch_size": patch})
+    return files
+
+
+LATENCY_ONLY_EODT = _latency_only_eodt()
 # The models of the benchmark without trained weights (EODT_SPEC.md §6): slow on the CPU
 UNTRAINED_YAMLS = {
     "eodt_vitb": CONFIGS / "eodt" / "eodt_vitb_576_l2-3_selection.yaml",
@@ -103,6 +143,7 @@ UNTRAINED_YAMLS = {
     "rfdetr_table7_xl": CONFIGS / "baseline" / "rfdetr_table7_xl.yaml",
     "rfdetr_table7_2xl": CONFIGS / "baseline" / "rfdetr_table7_2xl.yaml",
     "rfdetr_table7_max": CONFIGS / "baseline" / "rfdetr_table7_max.yaml",
+    **{name: CONFIGS / "eodt" / f"{name}.yaml" for name in LATENCY_ONLY_EODT},
 }
 # Table 7 of RF-DETR (resolution, patch, windows, decoder layers) and the parameters (M, with 13 groups) and GFLOPs of
 # Appendix E, from which the decoder that the table does not give was inferred (EODT_SPEC.md §6)
@@ -192,6 +233,12 @@ def test_inference_model(name: str) -> None:
     torch.testing.assert_close(logits, out["pred_logits"])
     assert torch.equal(compiled_boxes, boxes)
     assert torch.equal(compiled_logits, logits)
+    num_queries = model_config.num_queries
+    assert boxes.shape == (1, num_queries, 4) and logits.shape == (1, num_queries, model_config.num_classes + 1)
+    if isinstance(model, EoDT) and ranking:  # selection: Q distinct patches of the grid
+        num_patches = (model_config.resolution // model_config.patch_size) ** 2
+        assert ranking[0].shape == (1, num_queries) and int(ranking[0].max()) < num_patches
+        assert ranking[0].unique().numel() == num_queries
 
     macs = count_macs(model, model_config.resolution)
     components = EODT_COMPONENTS if isinstance(model, EoDT) else LWDETR_COMPONENTS
@@ -320,6 +367,82 @@ def test_latency_only_rings(derived: str, base: str, changes: dict[str, Any] | N
     for key in ("model_config", "train_config"):  # same classes
         assert content["model"][key]["class_path"] == base_content["model"][key]["class_path"]
     load_configs(path)
+
+
+@pytest.mark.parametrize("name", list(LATENCY_ONLY_EODT))
+def test_latency_only_eodt_yaml(name: str) -> None:
+    """EoDT at 880 px and in the latency map copies its 576 px YAML with only the fields of its factor.
+
+    ``positional_encoding_size``, absent from the 576 px files (default 576 // 16 = 36), is written wherever resolution
+    or patch change and equals resolution // patch_size. The training configuration changes only in output_dir and run;
+    the constraints of EoDT hold: L2 at most the blocks of the ViT and, with selection, Q at most the patches of the
+    grid (learned queries are not patches: no such limit).
+    """
+    base, changes = LATENCY_ONLY_EODT[name]
+    path, base_path = CONFIGS / "eodt" / f"{name}.yaml", CONFIGS / "eodt" / f"{base}.yaml"
+    base_model, base_train = _init_args(base_path)
+    model, train = _init_args(path)
+    content, base_content = (yaml.safe_load(file.read_text(encoding="utf-8")) for file in (path, base_path))
+
+    assert "positional_encoding_size" not in base_model
+    if {"resolution", "patch_size"} & set(changes):
+        base_model = {**base_model, "positional_encoding_size": 576 // 16}
+    assert _changed(base_model, model) == changes
+    assert _changed(base_train, train) == _own_run(path)
+    for key in ("model_config", "train_config"):  # same classes
+        assert content["model"][key]["class_path"] == base_content["model"][key]["class_path"]
+    model_config = load_configs(path)[0]
+    grid = model_config.resolution // model_config.patch_size
+    assert grid * model_config.patch_size == model_config.resolution
+    assert model_config.positional_encoding_size == grid
+    if model_config.query_mode == "selection":
+        assert model_config.num_queries <= grid**2
+    assert model_config.num_l2_blocks <= (24 if model_config.backbone_name.startswith("vit_large") else 12)
+
+
+@pytest.mark.parametrize(("resolution", "patch_size"), [(504, 14), (720, 20), (880, 20)])
+def test_eodt_dinov2_resampled(resolution: int, patch_size: int) -> None:
+    """At patch 14 and 20 the backbone of EoDT holds the pretrained DINOv2, resampled as timm's checkpoint_filter_fn.
+
+    Patch embedding: FlexiViT resize, unchanged at the native patch 14. Positional embedding of the patches (CLS and
+    registers have none): bicubic antialiased interpolation from the native 37 x 37 grid. The blocks are the pretrained
+    ones. On ViT-S; ViT-B and ViT-L load through the same code (test_inference_model builds them from their YAML).
+    """
+    native = timm.create_model(VITS, pretrained=True, num_classes=0)
+    vit = EoDTBackbone(VITS, resolution, patch_size, 3, pretrained=True).vit
+    grid = resolution // patch_size
+    weight = resample_patch_embed(
+        native.patch_embed.proj.weight, [patch_size, patch_size], interpolation="bicubic", antialias=True
+    )
+    pos_embed = resample_abs_pos_embed(
+        native.pos_embed, new_size=[grid, grid], num_prefix_tokens=0, interpolation="bicubic", antialias=True
+    )
+
+    assert tuple(vit.patch_embed.grid_size) == (grid, grid)
+    assert vit.patch_embed.proj.weight.shape[-2:] == (patch_size, patch_size)
+    assert vit.pos_embed.shape[1] == grid * grid
+    assert torch.equal(vit.patch_embed.proj.weight, weight)
+    assert torch.equal(vit.pos_embed, pos_embed)
+    assert torch.equal(vit.patch_embed.proj.weight, native.patch_embed.proj.weight) == (patch_size == 14)
+    assert torch.equal(vit.blocks[0].attn.qkv.weight, native.blocks[0].attn.qkv.weight)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "eodt_vitb_880p20_l2-3_selection",
+        "eodt_vitb_720p20_l2-3_selection",
+        "eodt_vitb_704_l2-3_selection",
+        "eodt_vitb_504p14_l2-3_selection",
+    ],
+)
+def test_latency_only_eodt_input(name: str) -> None:
+    """The evaluation pipeline of the benchmark gives the square input of the model, also when not a multiple of 64."""
+    model_config = load_configs(CONFIGS / "eodt" / f"{name}.yaml")[0]
+    images = val_images(_coco_mini_config(), model_config)
+    resolution = model_config.resolution
+
+    assert {tuple(image.shape) for image in images} == {(1, 3, resolution, resolution)}
 
 
 def test_maxdec_baseline_has_no_windows() -> None:

@@ -18,7 +18,8 @@ The jobs run only on Leonardo; on the PC these tests check that:
   published checkpoints and the models without trained weights) on a reserved node, with the first protocol or, given
   PROTOCOL and the venv of the benchmark, with the compiler settings of Niccolò and two runs in fp16;
   ``prepare_offline.sh`` downloads the published checkpoints; ``env.sh`` keeps the modules and the venv of training by
-  default; ``benchmark_debug.sh`` tries the new protocol in the debug queue;
+  default; ``benchmark_debug.sh`` tries the new protocol in the debug queue or, given YAML files as arguments,
+  measures only those;
 - ``eval_published.sh`` evaluates the models of the YAML file of ``configs/eval/`` given as argument, in the debug
   queue, on one GPU and within 30 minutes, from the published checkpoints that ``prepare_offline.sh`` downloads or
   from the ``last_ema.pth`` of our runs;
@@ -330,6 +331,33 @@ def test_benchmark_debug_job() -> None:
     assert models is not None and models["paths"].split() == FP16_MODELS
     assert "--published medium" in script and "_fp16.json" in script
     for path in models["paths"].split():
+        load_configs(ROOT / path)
+
+
+def list_branch(script: str) -> str:
+    """The body of the branch of a benchmark job that measures only the YAML files given as arguments."""
+    branch = re.search(r"^if \[ \$# -gt 0 \]; then\n(?P<body>.*?)\nfi\n", script, flags=re.DOTALL | re.M)
+    assert branch is not None
+    return branch["body"]
+
+
+def test_benchmark_debug_job_with_a_list() -> None:
+    """Given YAML files, benchmark_debug.sh checks that they exist before using the GPU and measures only those models.
+
+    In bf16 with the protocol of the job, one process each, then it stops: no diagnosis, published Medium or fp16. The
+    YAML files of its usage example exist.
+    """
+    script = (ROOT / "scripts" / "leonardo" / "benchmark_debug.sh").read_text(encoding="utf-8")
+    body = list_branch(script)
+    usage = re.findall(r"^#   sbatch scripts/leonardo/benchmark_debug.sh (\S.*)$", script, flags=re.M)
+
+    assert script.index('[ -f "$yaml" ] || {') < script.index("nvidia-smi") < script.index("if [ $# -gt 0 ]")
+    assert script.index("if [ $# -gt 0 ]") < script.index("diagnose_compile.py")
+    assert 'for yaml in "$@"; do' in body and body.rstrip().endswith("exit 0")
+    assert 'srun python scripts/eodt/benchmark.py run $PROTOCOL --model "$yaml"' in body
+    assert "FP16" not in body and "--published" not in body
+    assert len(usage) == 1
+    for path in usage[0].split():
         load_configs(ROOT / path)
 
 

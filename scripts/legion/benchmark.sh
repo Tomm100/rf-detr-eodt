@@ -30,6 +30,11 @@
 #
 #   scontrol update JobId=<job id> TimeLimit=<hh:mm:ss>
 #
+# With experiment YAML files as arguments it measures only those models with h200.yaml, and nothing else (no published
+# checkpoints, no fp16): for instance the latency map of EoDT with the 2XL. Pass a short time limit on the command line:
+#
+#   sbatch --time=02:00:00 scripts/legion/benchmark.sh configs/baseline/rfdetr_table7_2xl.yaml configs/eodt/eodt_vitl_880p20_l2-4_selection.yaml
+#
 # The records go to ~/runs/benchmark/<job id>/<model>.json; the test of step 13 compares two jobs:
 #
 #   python scripts/eodt/benchmark.py compare ~/runs/benchmark/<job 1> ~/runs/benchmark/<job 2>
@@ -70,6 +75,10 @@ FP16_MODELS="
 configs/eodt/eodt_vits_576_l2-3_selection.yaml
 configs/baseline/baseline_medium_win.yaml
 "
+# a misspelt file stops the job before the GPU is used
+for yaml in "$@"; do
+    [ -f "$yaml" ] || { echo "$yaml not found" >&2; exit 1; }
+done
 
 nvidia-smi
 python scripts/eodt/cuda_env.py
@@ -77,6 +86,13 @@ which gcc
 gcc --version | head -1
 # srun gives each process the cores of sbatch explicitly: recent Slurm versions do not pass --cpus-per-task to srun
 RUN=(srun --cpus-per-task="$SLURM_CPUS_PER_TASK" python scripts/eodt/benchmark.py run)
+if [ $# -gt 0 ]; then
+    for yaml in "$@"; do
+        "${RUN[@]}" $PROTOCOL --model "$yaml" --output "$OUT/$(basename "$yaml" .yaml).json"
+    done
+    echo "records in $OUT"
+    exit 0
+fi
 for yaml in $MODELS $UNTRAINED; do
     "${RUN[@]}" $PROTOCOL --model "$yaml" --output "$OUT/$(basename "$yaml" .yaml).json"
 done
