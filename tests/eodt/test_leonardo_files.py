@@ -412,6 +412,7 @@ def test_scripts_have_unix_line_endings() -> None:
     scripts = sorted((ROOT / "scripts" / "leonardo").glob("*.sh"))
 
     assert {script.name for script in scripts} == {
+        "audit_debug.sh",
         "benchmark.sh",
         "benchmark_debug.sh",
         "env.sh",
