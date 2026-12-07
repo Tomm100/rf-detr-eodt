@@ -151,7 +151,7 @@ def test_yaml_of_medium_gd13() -> None:
 
 
 def test_yaml_of_vitl_learned() -> None:
-    """EoDT-L with learned queries (recipe lrcd1): from the last_ema.pth of its run, in bf16 with maxDets 100.
+    """EoDT-L with learned queries (recipe lrcd1): from the last_ema.pth of its run, in bf16 and fp32 with maxDets 100.
 
     Data, workers and run_yaml are those of the other runs' jobs.
     """
@@ -165,7 +165,7 @@ def test_yaml_of_vitl_learned() -> None:
     assert model.experiment_yaml == "configs/eodt/eodt_vitl_576_l2-4_learned_lrcd1.yaml"
     output_dir = _content(ROOT / model.experiment_yaml)["model"]["train_config"]["init_args"]["output_dir"]
     assert model.checkpoint == f"{output_dir}/last_ema.pth"
-    assert model.published is None and model.precisions == ["bf16"]
+    assert model.published is None and model.precisions == ["bf16", "fp32"]
     assert load_configs(model.experiment_yaml)[0].query_mode == "learned"
 
 

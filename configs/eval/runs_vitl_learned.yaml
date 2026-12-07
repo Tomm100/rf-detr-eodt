@@ -20,4 +20,4 @@ models:
     published: null
     experiment_yaml: configs/eodt/eodt_vitl_576_l2-4_learned_lrcd1.yaml
     checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/eodt_vitl_576_l2-4_learned_lrcd1/last_ema.pth
-    precisions: [bf16]  # as in the run
+    precisions: [bf16, fp32]  # bf16 as in the run; fp32 to estimate D7 of the audit (learned boxes from a bf16 sigmoid)
