@@ -169,6 +169,25 @@ def test_yaml_of_vitl_learned() -> None:
     assert load_configs(model.experiment_yaml)[0].query_mode == "learned"
 
 
+def test_yaml_of_vitl_selection_fp32() -> None:
+    """EoDT-L selection (recipe lrcd1), control of D7 of the audit: in bf16 and fp32 as EoDT-L learned.
+
+    The same file as runs_vitl_learned.yaml but for the model, from the last_ema.pth of its run.
+    """
+    learned = load_eval_config(EVAL_DIR / "runs_vitl_learned.yaml")
+    config = load_eval_config(EVAL_DIR / "runs_vitl_selection_fp32.yaml")
+
+    assert (config.run_yaml, config.dataset_dir) == (learned.run_yaml, learned.dataset_dir)
+    assert (config.devices, config.num_workers, config.official_max_dets) == (1, learned.num_workers, [100])
+    (model,) = config.models
+    assert model.name == "eodt_vitl_576_l2-4_selection_lrcd1"
+    assert model.experiment_yaml == "configs/eodt/eodt_vitl_576_l2-4_selection_lrcd1.yaml"
+    output_dir = _content(ROOT / model.experiment_yaml)["model"]["train_config"]["init_args"]["output_dir"]
+    assert model.checkpoint == f"{output_dir}/last_ema.pth"
+    assert model.published is None and model.precisions == ["bf16", "fp32"]
+    assert load_configs(model.experiment_yaml)[0].query_mode == "selection"
+
+
 @pytest.mark.parametrize("path", sorted(EVAL_DIR.glob("*.yaml")), ids=lambda path: path.stem)
 def test_every_model_is_evaluated_as_in_its_run(path: Path) -> None:
     """A trained model has the evaluation settings of run_yaml in its own YAML, and is evaluated in the run's precision.
