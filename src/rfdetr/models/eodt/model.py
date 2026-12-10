@@ -89,6 +89,12 @@ class EoDT(nn.Module):
             self.refpoint_embed = nn.Embedding(num_queries, 4)
             nn.init.constant_(self.refpoint_embed.weight, 0)
             self.ref_point_head = MLP(2 * hidden_dim, hidden_dim, hidden_dim, 2)
+            # As Transformer._reset_parameters of RF-DETR, whose Transformer holds enc_output and ref_point_head:
+            # xavier uniform on the weight matrices, over the default init, biases left at their default. Last, so
+            # that every other parameter keeps the initialization it had before (D2 of the audit of 07/12/2026).
+            for param in (*self.selection.enc_output.parameters(), *self.ref_point_head.parameters()):
+                if param.dim() > 1:
+                    nn.init.xavier_uniform_(param)
 
     def forward(
         self, samples: NestedTensor | Tensor, targets: list[dict[str, Tensor]] | None = None
