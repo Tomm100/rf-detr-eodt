@@ -1,11 +1,14 @@
 # ------------------------------------------------------------------------
 # EoDT: encoder-only detection on top of RF-DETR
 # ------------------------------------------------------------------------
-"""Names of the same DINOv2 tensor in the baseline (Hugging Face, through RF-DETR) and in EoDT (timm)."""
+"""Names of the same DINOv2 tensor in RF-DETR's class (Hugging Face) and in timm, the ViT of EoDT before D5.
+
+Used by the tests that compare RF-DETR's loader with timm's, now that EoDT itself has RF-DETR's class.
+"""
 
 import re
 
-# Hugging Face names of the baseline encoder (after "backbone.0.encoder.encoder.") -> timm names of EoDT, first match
+# Hugging Face names of RF-DETR's encoder (after "backbone.0.encoder.encoder.") -> timm names, first match
 # wins. query, key and value are the three thirds of timm's qkv; mask_token has no counterpart.
 BASELINE_TO_EODT = [
     (r"^embeddings\.cls_token$", "cls_token"),
@@ -21,13 +24,13 @@ BASELINE_TO_EODT = [
 
 
 def eodt_vit_name(baseline_name: str) -> str:
-    """Return the timm name in EoDT of a tensor of the baseline encoder, given by its Hugging Face name.
+    """Return the timm name of a tensor of RF-DETR's DINOv2 encoder, given by its Hugging Face name.
 
     Args:
-        baseline_name: Name in the baseline encoder, without the ``backbone.0.encoder.encoder.`` prefix.
+        baseline_name: Name in RF-DETR's encoder, without the ``backbone.0.encoder.encoder.`` prefix.
 
     Returns:
-        Name in EoDT's timm ViT, without the ``backbone.vit.`` prefix.
+        Name in timm's DINOv2.
 
     Raises:
         KeyError: If the tensor has no counterpart in timm.

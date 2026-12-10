@@ -23,12 +23,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import timm
 import torch
-from torch import nn
 
 from rfdetr._namespace import _namespace_from_configs
 from rfdetr.models.eodt import EoDT, load_configs
+from rfdetr.models.eodt import backbone as eodt_backbone
 from rfdetr.training.callbacks.best_model import BestModelCallback
 from rfdetr.training.callbacks.coco_eval import COCOEvalCallback
 from rfdetr.training.callbacks.ema import RFDETREMACallback
@@ -81,7 +80,7 @@ def test_num_l2_blocks_reaches_model(eodt_yaml: Callable[..., Path]) -> None:
     num_tokens = []
     hooks = [
         block.register_forward_pre_hook(lambda module, args: num_tokens.append(args[0].shape[1]))
-        for block in model.backbone.vit.blocks
+        for block in model.backbone.vit.encoder.layer
     ]
 
     with torch.no_grad():
@@ -105,18 +104,13 @@ def test_queries_and_classes_reach_model(eodt_yaml: Callable[..., Path]) -> None
 
 
 def test_backbone_name_reaches_model(eodt_yaml: Callable[..., Path], monkeypatch: pytest.MonkeyPatch) -> None:
-    """The backbone in the YAML is the timm model that is created; ViT-S is created in its place, no download."""
-    create_model = timm.create_model
-    names = []
+    """The backbone in the YAML chooses the size of the ViT and of the DINOv2 weights; the loader only records it."""
+    sizes = []
+    monkeypatch.setattr(eodt_backbone, "load_pretrained_dinov2", lambda encoder, size: sizes.append(size))
+    module = _module(eodt_yaml({**SMALL, "backbone_name": "vit_large_patch14_reg4_dinov2", "num_l2_blocks": 4}))
 
-    def record_name(name: str, **kwargs: Any) -> nn.Module:
-        names.append(name)
-        return create_model("vit_small_patch14_reg4_dinov2", **kwargs)
-
-    monkeypatch.setattr(timm, "create_model", record_name)
-    _module(eodt_yaml({**SMALL, "backbone_name": "vit_large_patch14_reg4_dinov2", "num_l2_blocks": 4}))
-
-    assert names == ["vit_large_patch14_reg4_dinov2"]
+    assert sizes == ["large"]
+    assert (len(module.model.backbone.vit.encoder.layer), module.model.backbone.embed_dim) == (24, 1024)
 
 
 def test_learning_rates_reach_groups(eodt_yaml: Callable[..., Path]) -> None:
@@ -134,7 +128,7 @@ def test_learning_rates_reach_groups(eodt_yaml: Callable[..., Path]) -> None:
     by_name = {names[id(p)]: {k: v for k, v in g.items() if k != "params"} for g in groups for p in g["params"]}
 
     assert by_name["query_feat.weight"] == {"lr": 2e-4}
-    assert by_name["backbone.vit.blocks.11.attn.qkv.weight"] == {
+    assert by_name["backbone.vit.encoder.layer.11.attention.attention.query.weight"] == {
         "lr": pytest.approx(3e-4 * 0.9**2 * 0.5**2),
         "weight_decay": 0.05,
     }
@@ -211,9 +205,9 @@ def test_fit_from_yaml(eodt_yaml: Callable[..., Path]) -> None:
     names = {id(param): name for name, param in module.model.named_parameters()}
     groups = {names[id(param)]: group for group in optimizer.param_groups for param in group["params"]}
     assert (groups["query_feat.weight"]["initial_lr"], groups["query_feat.weight"]["weight_decay"]) == (1e-4, 1e-4)
-    qkv = groups["backbone.vit.blocks.11.attn.qkv.weight"]
-    assert qkv["initial_lr"] == pytest.approx(1.5e-4 * 0.8**2 * 0.7**2)
-    assert groups["backbone.vit.pos_embed"]["weight_decay"] == 0.0
+    query = groups["backbone.vit.encoder.layer.11.attention.attention.query.weight"]
+    assert query["initial_lr"] == pytest.approx(1.5e-4 * 0.8**2 * 0.7**2)
+    assert groups["backbone.vit.embeddings.position_embeddings"]["weight_decay"] == 0.0
     assert all(group["lr"] == pytest.approx(0.0, abs=1e-12) for group in optimizer.param_groups)  # end of cosine
     assert (Path(train_config.output_dir) / "last.ckpt").exists()
 
@@ -237,6 +231,9 @@ def test_module_from_yaml_sizes(
     loss = torch.stack([loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict]).sum()
     loss.backward()
 
-    assert len(module.model.backbone.vit.blocks) - module.model.backbone.num_l1_blocks == num_l2_blocks
+    assert len(module.model.backbone.vit.encoder.layer) - module.model.backbone.num_l1_blocks == num_l2_blocks
     assert torch.isfinite(loss)
-    assert all(param.grad is not None and torch.isfinite(param.grad).all() for param in module.model.parameters())
+    for name, param in module.model.named_parameters():
+        # mask_token of DINOv2 is not used by the detector, as in the baseline
+        assert (param.grad is None) == (name == "backbone.vit.embeddings.mask_token"), name
+        assert param.grad is None or torch.isfinite(param.grad).all(), name

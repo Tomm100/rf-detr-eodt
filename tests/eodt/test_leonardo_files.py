@@ -12,8 +12,8 @@ The jobs run only on Leonardo; on the PC these tests check that:
   ``scripts/leonardo/train.sh`` sets;
 - ``train.sh`` and ``overfit.sh`` take the YAML file as argument, the files named in their usage comments exist, and
   srun gives each process the cores of sbatch;
-- ``prepare_offline.sh`` puts in the cache the DINOv2 weights of the three sizes for EoDT (timm) and for the baseline
-  (Hugging Face), and its Python code downloads them and then loads them without internet;
+- ``prepare_offline.sh`` puts in the cache the DINOv2 weights of the three sizes for EoDT and the baseline (Hugging
+  Face; timm's only for ``vit_latency.py``), and its Python code downloads them and then loads them without internet;
 - ``benchmark.sh`` (step 13) measures the 24 models of the latency benchmark (EoDT, the rings of the baseline, RF-DETR's
   published checkpoints and the models without trained weights) on a reserved node, with the first protocol or, given
   PROTOCOL and the venv of the benchmark, with the compiler settings of Niccolò and two runs in fp16;

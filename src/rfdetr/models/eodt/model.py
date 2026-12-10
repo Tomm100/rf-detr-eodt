@@ -41,7 +41,7 @@ class EoDT(nn.Module):
       Each query is a learned content plus an encoding of its reference (``ref_point_head``), and in every L2 block
       the head predicts a delta with respect to the reference.
 
-    After every L2 block the query states go through the pretrained final norm of the ViT (``vit.norm``) and then
+    After every L2 block the query states go through the pretrained final norm of the ViT (``backbone.norm``) and then
     through one head shared by all blocks: a ``Linear`` for the classes and a 3-layer MLP for the box.
 
     Args:
@@ -112,7 +112,7 @@ class EoDT(nn.Module):
         tokens, queries, reference, enc_outputs = self._queries(x)
         query_states, _ = self.backbone.forward_l2(tokens, queries)
 
-        hs = torch.stack([self.backbone.vit.norm(state) for state in query_states])  # [L2, B, Q, D]
+        hs = torch.stack([self.backbone.norm(state) for state in query_states])  # [L2, B, Q, D]
         outputs_class, outputs_coord = self._predict(hs, reference)
 
         out = {
@@ -143,7 +143,7 @@ class EoDT(nn.Module):
         """
         tokens, queries, reference, _ = self._queries(x)
         query_states, _ = self.backbone.forward_l2(tokens, queries)
-        outputs_class, outputs_coord = self._predict(self.backbone.vit.norm(query_states[-1]), reference)
+        outputs_class, outputs_coord = self._predict(self.backbone.norm(query_states[-1]), reference)
         return outputs_coord, outputs_class
 
     def _queries(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor | None, dict[str, Tensor] | None]:
@@ -159,8 +159,8 @@ class EoDT(nn.Module):
         tokens = self.backbone.forward_l1(x)
         if self.query_mode == "learned":
             return tokens, self.query_feat.weight[None].expand(x.shape[0], -1, -1), None, None
-        # vit.norm only on this branch, as RF-DETR normalizes the features it exports; L2 gets the raw tokens
-        patches = self.backbone.vit.norm(tokens[:, self.backbone.num_prefix_tokens :])
+        # the final norm only on this branch, as RF-DETR normalizes the features it exports; L2 gets the raw tokens
+        patches = self.backbone.norm(tokens[:, self.backbone.num_prefix_tokens :])
         boxes_b0, enc_logits, enc_boxes = self.selection(patches, self.backbone.grid_size)
         reference = reparam_boxes(self.refpoint_embed.weight[None], boxes_b0)  # [B, Q, 4]
         # as ref_point_head in RF-DETR's decoder: D / 2 frequencies per coordinate, 2D features

@@ -1,14 +1,15 @@
 # ------------------------------------------------------------------------
 # EoDT: encoder-only detection on top of RF-DETR
 # ------------------------------------------------------------------------
-"""Latency of the ViT alone: timm's DINOv2 of EoDT against RF-DETR's DINOv2 class of the baselines (audit, D.13a).
+"""Latency of the ViT alone: timm's DINOv2, the ViT of EoDT up to D5, against RF-DETR's DINOv2 class (audit, D.13a).
 
-The two ViTs are taken from the models of the benchmark, built from their experiment YAML files as ``benchmark.py``
-builds them (``build_inference_model``: pretrained weights, eval, ``export()``, no gradients), in the same
-configuration: DINOv2 with 4 registers, 576 px, patch 16, no windows. Both return the same thing, the patch tokens of
-the last block after DINOv2's final LayerNorm as a ``[1, C, 36, 36]`` map:
+Since D5 EoDT has RF-DETR's class too; this script keeps the measurement of the audit reproducible. The two ViTs have
+the configuration of the experiment YAML files of the benchmark: DINOv2 with 4 registers, 576 px, patch 16, no
+windows, pretrained weights, eval, no gradients. Both return the same thing, the patch tokens of the last block after
+DINOv2's final LayerNorm as a ``[1, C, 36, 36]`` map:
 
-- ``timm``: ``EoDTBackbone.forward`` of an EoDT YAML (all the blocks, no queries), then the patch tokens reshaped;
+- ``timm``: timm's DINOv2 built as EoDT built it up to D5 (``timm.create_model`` with the backbone name, resolution
+  and patch size of an EoDT YAML), all the blocks with ``forward_features``, then the patch tokens reshaped;
 - ``rfdetr``: RF-DETR's ``DinoV2`` of a baseline YAML without projector (one exported stage, the last block,
   ``num_windows: 1``), which already returns that map.
 
@@ -27,11 +28,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+import timm
 import torch
 from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
 
+from rfdetr.models.eodt import load_configs
 from rfdetr.models.eodt.benchmark import (
     build_inference_model,
     environment_info,
@@ -53,16 +56,16 @@ YAMLS = {
 
 
 class TimmViT(nn.Module):
-    """The ViT of EoDT without queries, returning the patch map of the last block as RF-DETR's ``DinoV2`` does."""
+    """timm's DINOv2, returning the patch map of the last block as RF-DETR's ``DinoV2`` does."""
 
-    def __init__(self, backbone: nn.Module) -> None:
+    def __init__(self, vit: nn.Module) -> None:
         super().__init__()
-        self.backbone = backbone
+        self.vit = vit
 
     def forward(self, x: Tensor) -> tuple[Tensor, Tensor]:
         """Patch tokens after the final norm, ``[B, C, H, W]``; returned twice for ``measure_latency`` (see below)."""
-        tokens = self.backbone(x)[:, self.backbone.num_prefix_tokens :]
-        height, width = self.backbone.grid_size
+        tokens = self.vit.forward_features(x)[:, self.vit.num_prefix_tokens :]
+        height, width = self.vit.patch_embed.grid_size
         features = tokens.reshape(x.shape[0], height, width, -1).permute(0, 3, 1, 2).contiguous()
         # measure_latency compares (boxes, logits) with its eager fp32 reference: the map stands for both
         return features, features
@@ -82,17 +85,29 @@ class RFDETRViT(nn.Module):
 
 
 def build_vit(size: str, impl: str) -> tuple[nn.Module, Any, str]:
-    """Build the ViT of one case from its YAML file, as the benchmark builds the whole model.
+    """Build the ViT of one case from its YAML file.
+
+    timm's ViT is built as EoDT built it up to D5; RF-DETR's is taken from the model of the baseline, built as the
+    benchmark builds it (``build_inference_model``).
 
     Returns:
         The ViT, the model configuration of the YAML file (for the images) and a description of its attention.
     """
     yaml = YAMLS[(size, impl)]
-    model, model_config = build_inference_model(model_yaml=yaml)
     if impl == "timm":
-        attention = "sdpa" if model.backbone.vit.blocks[0].attn.fused_attn else "eager"
-        vit = TimmViT(model.backbone)
+        model_config = load_configs(yaml)[0]
+        resolution = model_config.resolution
+        timm_vit = timm.create_model(
+            model_config.backbone_name,
+            pretrained=True,
+            img_size=(resolution, resolution),
+            patch_size=model_config.patch_size,
+            num_classes=0,
+        ).requires_grad_(False)
+        attention = "sdpa" if timm_vit.blocks[0].attn.fused_attn else "eager"
+        vit = TimmViT(timm_vit)
     else:
+        model, model_config = build_inference_model(model_yaml=yaml)
         encoder = model.backbone[0].encoder  # DinoV2, already exported with the model
         if encoder.encoder.config.num_windows != 1 or encoder.encoder.config.out_features != [
             f"stage{encoder.encoder.config.num_hidden_layers}"

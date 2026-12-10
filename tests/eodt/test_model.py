@@ -8,7 +8,7 @@ Covers:
 - RF-DETR's ``PostProcess`` accepts the output unchanged.
 - ``aux_outputs`` has L2 - 1 elements.
 - Boxes in [0, 1], also with the sigmoid saturated.
-- Every prediction is the shared head applied to ``vit.norm`` of the query states, block by block.
+- Every prediction is the shared head applied to the final norm of the ViT on the query states, block by block.
 - One head only, and no LayerNorm outside the ViT.
 - The queries entering L2 are the learned embeddings, the same for every image.
 - Gradient on queries, head and backbone.
@@ -30,6 +30,8 @@ RESOLUTION = 224  # 14 x 14 grid keeps the CPU tests fast
 PATCH_SIZE = 16
 NUM_QUERIES = 10
 NUM_CLASSES = 91  # COCO: raw category ids 1..90 used as logit indices
+# DINOv2's masked-image-modeling token: not used by the detector, no gradient (as in the baseline)
+MASK_TOKEN = "backbone.vit.embeddings.mask_token"
 
 
 def _images(batch_size: int, resolution: int = RESOLUTION, seed: int = 0) -> Tensor:
@@ -130,7 +132,7 @@ def test_boxes_in_unit_interval(weight_scale: float) -> None:
 
 
 def test_outputs_match_shared_head() -> None:
-    """After every L2 block, the predictions are the one shared head applied to ``vit.norm`` of the query states."""
+    """After every L2 block, the predictions are the one shared head on the final ViT norm of the query states."""
     model = _model().eval()
     x = _images(2)
     norm_inputs, norm_outputs = [], []
@@ -139,7 +141,7 @@ def test_outputs_match_shared_head() -> None:
         norm_inputs.append(args[0])
         norm_outputs.append(output)
 
-    hook = model.backbone.vit.norm.register_forward_hook(record)
+    hook = model.backbone.vit.layernorm.register_forward_hook(record)
 
     with torch.no_grad():
         try:
@@ -188,7 +190,7 @@ def test_norm_is_vit_norm() -> None:
     x = _images(2)
     with torch.no_grad():
         before = model(x)
-        model.backbone.vit.norm.weight.mul_(2)
+        model.backbone.vit.layernorm.weight.mul_(2)
         after = model(x)
 
     for prediction_before, prediction_after in zip(_all_predictions(before), _all_predictions(after)):
@@ -199,7 +201,7 @@ def test_norm_is_vit_norm() -> None:
 def test_queries_are_image_independent() -> None:
     """The queries entering the first L2 block are the learned embeddings, for every image of the batch."""
     model = _model().eval()
-    first_l2_block = model.backbone.vit.blocks[model.backbone.num_l1_blocks]
+    first_l2_block = model.backbone.vit.encoder.layer[model.backbone.num_l1_blocks]
     inputs = []
     hook = first_l2_block.register_forward_pre_hook(lambda module, args: inputs.append(args[0]))
 
@@ -215,7 +217,10 @@ def test_queries_are_image_independent() -> None:
 
 
 def test_gradient_reaches_queries_head_backbone() -> None:
-    """A loss on all predictions gives a finite, non-zero gradient to every query and every parameter."""
+    """A loss on all predictions gives a finite, non-zero gradient to every query and every parameter.
+
+    The exception is ``mask_token`` of DINOv2, which the detector does not use, as in the baseline.
+    """
     model = _model(pretrained=True).train()
 
     out = model(_images(2))
@@ -229,6 +234,9 @@ def test_gradient_reaches_queries_head_backbone() -> None:
     for group, module in groups.items():
         for name, param in module.named_parameters():
             assert param.requires_grad, f"{group}.{name}"
+            if f"{group}.{name}" == MASK_TOKEN:
+                assert param.grad is None
+                continue
             assert param.grad is not None, f"{group}.{name}"
             assert torch.isfinite(param.grad).all(), f"{group}.{name}"
             assert param.grad.abs().sum() > 0, f"{group}.{name}"

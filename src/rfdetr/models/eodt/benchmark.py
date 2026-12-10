@@ -210,11 +210,15 @@ def _components(model: nn.Module) -> dict[str, list[str]]:
     Each path is a module that the forward calls: ``FlopCounterMode`` counts a module with all its submodules.
     """
     if isinstance(model, EoDT):
-        blocks = range(len(model.backbone.vit.blocks))
+        blocks = range(len(model.backbone.vit.encoder.layer))
         l1 = model.backbone.num_l1_blocks
         return {
-            "vit_l1": ["backbone.vit.patch_embed", *(f"backbone.vit.blocks.{i}" for i in blocks[:l1])],
-            "vit_l2": [f"backbone.vit.blocks.{i}" for i in blocks[l1:]],
+            # EoDTBackbone.embed calls the patch embedding, not the module of the embeddings
+            "vit_l1": [
+                "backbone.vit.embeddings.patch_embeddings",
+                *(f"backbone.vit.encoder.layer.{i}" for i in blocks[:l1]),
+            ],
+            "vit_l2": [f"backbone.vit.encoder.layer.{i}" for i in blocks[l1:]],
             "first_stage": ["selection", "ref_point_head"],  # absent with learned queries
             "heads": ["class_embed", "bbox_embed"],
         }
@@ -545,10 +549,9 @@ def measure_latency(model: nn.Module, images: DataLoader, config: BenchmarkConfi
 
 
 def _attention(model: nn.Module) -> str:
-    """Attention implementation of the ViT: SDPA (fused when available) or eager."""
-    if isinstance(model, EoDT):
-        return "sdpa" if model.backbone.vit.blocks[0].attn.fused_attn else "eager"
-    return model.backbone[0].encoder.encoder.config._attn_implementation
+    """Attention implementation of the ViT, RF-DETR's DINOv2 class in every model: SDPA or eager."""
+    encoder = model.backbone.vit if isinstance(model, EoDT) else model.backbone[0].encoder.encoder
+    return encoder.config._attn_implementation
 
 
 def _triton_version() -> str | None:

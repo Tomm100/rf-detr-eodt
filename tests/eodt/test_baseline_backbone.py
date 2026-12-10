@@ -9,8 +9,9 @@ Covers:
 - The pretrained Hugging Face checkpoint is loaded at patch 16 with no missing or unexpected key: every tensor but
   the two resampled embeddings equals the checkpoint, read independently of the loader, and differs from the random
   initialization that RF-DETR alone would leave.
-- The conversion 14 -> 16 gives exactly the weights that timm gives EoDT, tensor by tensor, and the baseline ViT
-  without windows computes exactly the features of EoDT's ViT.
+- Since D5 EoDT's ViT is the same class with the same loader: the baseline encoder has exactly the tensors of EoDT's
+  ViT, with the same names, and the baseline ViT without windows computes exactly (bit for bit) the features of
+  EoDT's ViT. That the weights are those timm gave EoDT before D5 is checked by ``test_backbone.py`` on the features.
 - Windows and exported stages do not change the loaded weights.
 - A checkpoint that does not match the encoder is rejected.
 - The upper bound of Table 7 (§9 step 11 (3), §10), built from its YAML files: DINOv2-B without registers loads at
@@ -40,7 +41,7 @@ from rfdetr.models.eodt import BaselineConfig, EoDTBackbone, load_configs, load_
 from rfdetr.models.lwdetr import build_model, build_model_from_config
 from tests.eodt.vit_names import eodt_vit_name
 
-# DINOv2 size, timm name of EoDT's backbone, depth
+# DINOv2 size, backbone name of EoDT (the name of its DINOv2 checkpoint in the YAML files), depth
 SIZES = [
     pytest.param("small", "vit_small_patch14_reg4_dinov2", 12, id="vits"),
     pytest.param("base", "vit_base_patch14_reg4_dinov2", 12, id="vitb", marks=pytest.mark.gpu),
@@ -115,7 +116,7 @@ def upperbound_encoder() -> Callable[[str], nn.Module]:
 
 @pytest.fixture(scope="module")
 def eodt_backbone() -> Callable[[str], EoDTBackbone]:
-    """Return a builder of EoDT's pretrained timm backbone at the baseline's resolution, cached per name."""
+    """Return a builder of EoDT's pretrained backbone at the baseline's resolution, cached per name."""
     cache: dict[str, EoDTBackbone] = {}
 
     def build(name: str) -> EoDTBackbone:
@@ -201,47 +202,26 @@ def test_loaded_weights_are_not_random(baseline_encoder) -> None:
     assert not loaded[MASK_TOKEN].any() and not initialized[MASK_TOKEN].any()
 
 
-@pytest.mark.parametrize(("size", "timm_name", "depth"), SIZES)
-def test_same_weights_as_eodt(size: str, timm_name: str, depth: int, baseline_encoder, eodt_backbone) -> None:
-    """Every DINOv2 tensor of the baseline equals the one that timm loads into EoDT at patch 16.
+@pytest.mark.parametrize(("size", "eodt_name", "depth"), SIZES)
+def test_same_weights_as_eodt(size: str, eodt_name: str, depth: int, baseline_encoder, eodt_backbone) -> None:
+    """The baseline encoder and EoDT's ViT hold the same tensors, with the same names, ``mask_token`` included."""
+    baseline = baseline_encoder(size, depth).state_dict()
+    eodt = eodt_backbone(eodt_name).vit.state_dict()
 
-    timm adds the position of CLS to the CLS token and keeps no position for CLS and registers; it fuses query, key
-    and value into one ``qkv``. ``mask_token`` has no counterpart.
-    """
-    encoder = baseline_encoder(size, depth)
-    baseline = encoder.state_dict()
-    eodt = eodt_backbone(timm_name).vit.state_dict()
-
-    compared = set()
+    assert set(baseline) == set(eodt)
     for name, tensor in baseline.items():
-        if name == MASK_TOKEN:
-            continue
-        eodt_name = eodt_vit_name(name)
-        expected = eodt[eodt_name]
-        if name == "embeddings.cls_token":
-            tensor = tensor + baseline[POS_EMBED][:, :1]
-        elif name == POS_EMBED:
-            tensor = tensor[:, 1:]
-        elif match := re.search(r"\.(query|key|value)\.", name):
-            third = expected.shape[0] // 3
-            index = ("query", "key", "value").index(match.group(1))
-            expected = expected[index * third : (index + 1) * third]
-        assert torch.equal(tensor, expected), f"{name} -> {eodt_name}"
-        compared.add(eodt_name)
-
-    assert compared == set(eodt)
+        assert torch.equal(tensor, eodt[name]), name
 
 
-@pytest.mark.parametrize(("size", "timm_name", "depth"), SIZES)
-def test_same_features_as_eodt(size: str, timm_name: str, depth: int, baseline_encoder, eodt_backbone) -> None:
-    """On the same image, the last block of the baseline without windows gives the features of EoDT's ViT.
+@pytest.mark.parametrize(("size", "eodt_name", "depth"), SIZES)
+def test_same_features_as_eodt(size: str, eodt_name: str, depth: int, baseline_encoder, eodt_backbone) -> None:
+    """On the same image, the last block of the baseline without windows gives exactly the features of EoDT's ViT.
 
-    RF-DETR exports the patch tokens after DINOv2's final LayerNorm, as ``EoDTBackbone.forward`` returns them. The
-    tolerance is fp32's, because Hugging Face computes query, key and value with three products and timm with one; on
-    the PC of the thesis the two are equal bit for bit.
+    RF-DETR exports the patch tokens after DINOv2's final LayerNorm, as ``EoDTBackbone.forward`` returns them. Since
+    D5 the two run the same blocks of the same class, so the features are equal bit for bit.
     """
     encoder = baseline_encoder(size, depth)
-    backbone = eodt_backbone(timm_name)
+    backbone = eodt_backbone(eodt_name)
     x = torch.randn(1, 3, RESOLUTION, RESOLUTION, generator=torch.Generator().manual_seed(0))
 
     with torch.no_grad():
@@ -249,7 +229,7 @@ def test_same_features_as_eodt(size: str, timm_name: str, depth: int, baseline_e
         eodt = backbone(x)[:, backbone.num_prefix_tokens :]  # [1, H * W, C]
 
     assert baseline.shape == (1, size_to_width[size], GRID, GRID)
-    torch.testing.assert_close(baseline.flatten(2).transpose(1, 2), eodt)  # default fp32 tolerances
+    torch.testing.assert_close(baseline.flatten(2).transpose(1, 2), eodt, rtol=0, atol=0)
 
 
 def test_windows_do_not_change_weights(baseline_encoder) -> None:

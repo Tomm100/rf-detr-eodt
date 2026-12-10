@@ -404,12 +404,15 @@ def test_latency_only_eodt_yaml(name: str) -> None:
 def test_eodt_dinov2_resampled(resolution: int, patch_size: int) -> None:
     """At patch 14 and 20 the backbone of EoDT holds the pretrained DINOv2, resampled as timm's checkpoint_filter_fn.
 
-    Patch embedding: FlexiViT resize, unchanged at the native patch 14. Positional embedding of the patches (CLS and
-    registers have none): bicubic antialiased interpolation from the native 37 x 37 grid. The blocks are the pretrained
-    ones. On ViT-S; ViT-B and ViT-L load through the same code (test_inference_model builds them from their YAML).
+    Patch embedding: FlexiViT resize, unchanged at the native patch 14. Positional embedding of the patches:
+    bicubic antialiased interpolation from the native 37 x 37 grid; the position of CLS comes first, as in RF-DETR's
+    class (timm keeps only the patches). The blocks are the pretrained ones: the query is the first third of timm's
+    ``qkv``. On ViT-S; ViT-B and ViT-L load through the same code (test_inference_model builds them from their YAML).
     """
     native = timm.create_model(VITS, pretrained=True, num_classes=0)
-    vit = EoDTBackbone(VITS, resolution, patch_size, 3, pretrained=True).vit
+    backbone = EoDTBackbone(VITS, resolution, patch_size, 3, pretrained=True)
+    embeddings = backbone.vit.embeddings
+    projection = embeddings.patch_embeddings.projection.weight
     grid = resolution // patch_size
     weight = resample_patch_embed(
         native.patch_embed.proj.weight, [patch_size, patch_size], interpolation="bicubic", antialias=True
@@ -418,13 +421,14 @@ def test_eodt_dinov2_resampled(resolution: int, patch_size: int) -> None:
         native.pos_embed, new_size=[grid, grid], num_prefix_tokens=0, interpolation="bicubic", antialias=True
     )
 
-    assert tuple(vit.patch_embed.grid_size) == (grid, grid)
-    assert vit.patch_embed.proj.weight.shape[-2:] == (patch_size, patch_size)
-    assert vit.pos_embed.shape[1] == grid * grid
-    assert torch.equal(vit.patch_embed.proj.weight, weight)
-    assert torch.equal(vit.pos_embed, pos_embed)
-    assert torch.equal(vit.patch_embed.proj.weight, native.patch_embed.proj.weight) == (patch_size == 14)
-    assert torch.equal(vit.blocks[0].attn.qkv.weight, native.blocks[0].attn.qkv.weight)
+    assert backbone.grid_size == (grid, grid)
+    assert projection.shape[-2:] == (patch_size, patch_size)
+    assert embeddings.position_embeddings.shape[1] == 1 + grid * grid
+    assert torch.equal(projection, weight)
+    assert torch.equal(embeddings.position_embeddings[:, 1:], pos_embed)
+    assert torch.equal(projection, native.patch_embed.proj.weight) == (patch_size == 14)
+    query = backbone.vit.encoder.layer[0].attention.attention.query.weight
+    assert torch.equal(query, native.blocks[0].attn.qkv.weight[: backbone.embed_dim])
 
 
 @pytest.mark.parametrize(

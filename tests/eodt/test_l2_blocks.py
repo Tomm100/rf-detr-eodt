@@ -6,9 +6,9 @@
 Covers:
 - Shapes of ``forward_l1`` and ``forward_l2`` at the default 576 px and 300 queries.
 - Layout inside L2: ``[queries, ViT tokens]``, and the outputs are cut at the same positions.
-- The tokens out of L1 equal those of the timm ViT without queries.
-- With 0 queries the output equals the step-1 forward and timm's ``forward_features``, for ViT-S,
-  ViT-B and ViT-L with the default L2.
+- The tokens out of L1 equal those of the ViT without queries, run by the forward of RF-DETR's DINOv2 class.
+- With 0 queries the output equals the step-1 forward and the patch features of RF-DETR's DINOv2 class (what the
+  baseline exports), for ViT-S, ViT-B and ViT-L with the default L2.
 - The queries receive a gradient.
 - The queries change the ViT tokens from the first L2 block on, and nothing before it
   (in L2 the patches attend to the queries).
@@ -67,11 +67,14 @@ def test_shapes() -> None:
 def test_l2_layout() -> None:
     """The first L2 block receives ``[queries, ViT tokens]``; the outputs are cut at the same positions."""
     backbone = EoDTBackbone(VITS, RESOLUTION, PATCH_SIZE, 3, pretrained=False).eval()
-    l2_blocks = backbone.vit.blocks[backbone.num_l1_blocks :]
+    l2_blocks = backbone.vit.encoder.layer[backbone.num_l1_blocks :]
     queries = _queries(backbone, 2, NUM_QUERIES)
     inputs, outputs = [], []
     hooks = [l2_blocks[0].register_forward_pre_hook(lambda module, args: inputs.append(args[0]))]
-    hooks += [block.register_forward_hook(lambda module, args, output: outputs.append(output)) for block in l2_blocks]
+    # a block of RF-DETR's DINOv2 returns a tuple, the tokens first
+    hooks += [
+        block.register_forward_hook(lambda module, args, output: outputs.append(output[0])) for block in l2_blocks
+    ]
 
     with torch.no_grad():
         tokens = backbone.forward_l1(_images(2))
@@ -91,17 +94,17 @@ def test_l2_layout() -> None:
 
 @pytest.mark.parametrize("num_l2_blocks", [3, 4])
 def test_l1_tokens_match_vit_without_queries(num_l2_blocks: int) -> None:
-    """The tokens out of L1 equal the output of the same block in timm's plain forward_features."""
+    """The tokens out of L1 equal the output of the same block in the plain forward of RF-DETR's DINOv2 class."""
     backbone = EoDTBackbone(VITS, RESOLUTION, PATCH_SIZE, num_l2_blocks, pretrained=True).eval()
     x = _images(2)
     captured = []
-    hook = backbone.vit.blocks[backbone.num_l1_blocks - 1].register_forward_hook(
-        lambda module, args, output: captured.append(output)
+    hook = backbone.vit.encoder.layer[backbone.num_l1_blocks - 1].register_forward_hook(
+        lambda module, args, output: captured.append(output[0])
     )
 
     with torch.no_grad():
         try:
-            backbone.vit.forward_features(x)
+            backbone.vit(x)
         finally:
             hook.remove()
         ours = backbone.forward_l1(x)
@@ -113,21 +116,25 @@ def test_l1_tokens_match_vit_without_queries(num_l2_blocks: int) -> None:
 
 @pytest.mark.parametrize(("name", "num_l2_blocks"), BACKBONES)
 def test_zero_queries_matches_step1(name: str, num_l2_blocks: int) -> None:
-    """With 0 queries, L1 + L2 followed by the final norm equal the step-1 forward and timm's ViT."""
+    """With 0 queries, L1 + L2 followed by the final norm equal the step-1 forward and RF-DETR's DINOv2 class.
+
+    The class exports the patch tokens after the final norm as a ``[B, C, H, W]`` map, as the baseline reads them.
+    """
     backbone = EoDTBackbone(name, RESOLUTION, PATCH_SIZE, num_l2_blocks, pretrained=True).eval()
     x = _images(2)
 
     with torch.no_grad():
         query_states, vit_tokens = backbone.forward_l2(backbone.forward_l1(x), _queries(backbone, 2, 0))
-        ours = backbone.vit.norm(vit_tokens)
+        ours = backbone.norm(vit_tokens)
         step1 = backbone(x)
-        timm_vit = backbone.vit.forward_features(x)
+        rfdetr_vit = backbone.vit(x, return_dict=True).feature_maps[-1]
 
     assert len(query_states) == num_l2_blocks
     for state in query_states:
         assert state.shape == (2, 0, backbone.embed_dim)
     torch.testing.assert_close(ours, step1, rtol=0, atol=0)
-    torch.testing.assert_close(ours, timm_vit, rtol=0, atol=0)
+    patches = ours[:, backbone.num_prefix_tokens :]
+    torch.testing.assert_close(patches, rfdetr_vit.flatten(2).transpose(1, 2), rtol=0, atol=0)
 
 
 def test_queries_receive_gradient() -> None:
@@ -158,8 +165,8 @@ def test_queries_affect_vit_tokens_only_in_l2(num_l2_blocks: int) -> None:
     def block_outputs(queries: Tensor) -> list[Tensor]:
         outputs = []
         hooks = [
-            block.register_forward_hook(lambda module, args, output: outputs.append(output))
-            for block in backbone.vit.blocks
+            block.register_forward_hook(lambda module, args, output: outputs.append(output[0]))
+            for block in backbone.vit.encoder.layer
         ]
         try:
             with torch.no_grad():

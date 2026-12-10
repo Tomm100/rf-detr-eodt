@@ -1,10 +1,10 @@
 # ------------------------------------------------------------------------
 # EoDT: encoder-only detection on top of RF-DETR
 # ------------------------------------------------------------------------
-"""Pretrained DINOv2 weights for the baseline, resampled to its patch size as timm does (EODT_SPEC.md §8, point 4).
+"""Pretrained DINOv2 weights for RF-DETR's DINOv2 class, resampled to its patch size as timm does (§8, point 4).
 
-The baseline uses DINOv2 with registers; the upper bound of Table 7 (§10) uses DINOv2 without registers, as RF-DETR's
-published checkpoints.
+The loader of the baseline and, since D5 of the audit of 07/12/2026, of EoDT. EoDT and the baseline use DINOv2 with
+registers; the upper bound of Table 7 (§10) uses DINOv2 without registers, as RF-DETR's published checkpoints.
 """
 
 from __future__ import annotations
@@ -63,12 +63,13 @@ def load_pretrained_dinov2(encoder: WindowedDinov2WithRegistersBackbone, size: s
     RF-DETR loads the Hugging Face weights only at the native patch 14 and 37 x 37 grid (``DinoV2.__init__``). The
     native model is loaded here in the same way (:func:`load_native_dinov2`), then the patch embedding and the
     positional embedding are resampled onto the patch size and the grid of ``encoder`` with the functions and
-    arguments of timm's ``checkpoint_filter_fn``, which loads the backbone of EoDT: FlexiViT resize of the patch
-    embedding, bicubic antialiased interpolation of the patch positions. The position of the CLS token and every other
-    tensor are copied unchanged. The checkpoint with or without registers is the one of the encoder.
+    arguments of timm's ``checkpoint_filter_fn``, which loaded the backbone of EoDT before D5: FlexiViT resize of the
+    patch embedding, bicubic antialiased interpolation of the patch positions. The position of the CLS token and every
+    other tensor are copied unchanged. The checkpoint with or without registers is the one of the encoder.
 
     Args:
-        encoder: DINOv2 encoder built by RF-DETR (``Backbone.encoder.encoder``), with or without registers.
+        encoder: DINOv2 encoder built by RF-DETR (``Backbone.encoder.encoder``) or by ``EoDTBackbone``, with or
+            without registers.
         size: DINOv2 size: ``"small"``, ``"base"`` or ``"large"``.
 
     Raises:

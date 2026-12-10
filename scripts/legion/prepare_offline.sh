@@ -4,8 +4,9 @@
 #
 #   bash scripts/legion/prepare_offline.sh
 #
-# It downloads into HF_HOME the DINOv2 weights of the models of the benchmark: the three sizes for EoDT (timm) and for
-# the baseline (Hugging Face facebook/dinov2-with-registers-*, read by RF-DETR's loader), DINOv2-B without registers
+# It downloads into HF_HOME the DINOv2 weights of the models of the benchmark: the three sizes for EoDT and the
+# baseline (Hugging Face facebook/dinov2-with-registers-*, read by RF-DETR's loader; timm's, the ViT of EoDT up to D5,
+# only for scripts/eodt/vit_latency.py), DINOv2-B without registers
 # for the architectures of Table 7 and DINOv2-S without registers for RF-DETR Medium as published, and checks that they
 # load without internet as on a compute node; downloads RF-DETR's published checkpoints into RF_HOME and checks their
 # MD5; checks that COCO val2017 is in ~/coco and creates the folder of the SLURM logs.
@@ -27,9 +28,9 @@ from rfdetr.models.eodt import load_native_dinov2
 state = "loaded offline" if os.environ["HF_HUB_OFFLINE"] == "1" else "downloaded"
 for size in sys.argv[1:]:
     name = f"vit_{size}_patch14_reg4_dinov2"
-    timm.create_model(name, pretrained=True, num_classes=0)  # EoDT
+    timm.create_model(name, pretrained=True, num_classes=0)  # the ViT of EoDT up to D5: for vit_latency.py only
     print(f"{name}: {state}")
-    load_native_dinov2(size)  # baseline: RF-DETR's loader at patch 14, which also checks every key
+    load_native_dinov2(size)  # EoDT and baseline: RF-DETR's loader at patch 14, which also checks every key
     print(f"facebook/dinov2-with-registers-{size}: {state}")
 load_native_dinov2("base", registers=False)  # architectures of Table 7: DINOv2-B without registers
 print(f"facebook/dinov2-base: {state}")

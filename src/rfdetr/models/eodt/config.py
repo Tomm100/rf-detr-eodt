@@ -40,6 +40,11 @@ _USED_FIELDS = frozenset(
 #: How the queries of EoDT are built (EODT_SPEC.md §3.3).
 QueryMode = Literal["learned", "selection"]
 
+#: DINOv2 checkpoints of EoDT, with 4 registers (§3.1): the keys of ``backbone.DINOV2_SIZES``.
+BackboneName = Literal[
+    "vit_small_patch14_reg4_dinov2", "vit_base_patch14_reg4_dinov2", "vit_large_patch14_reg4_dinov2"
+]
+
 
 class EoDTConfig(ModelConfig):
     """Architecture configuration of EoDT.
@@ -49,7 +54,8 @@ class EoDTConfig(ModelConfig):
     that EoDT does not use must keep its default.
 
     Attributes:
-        backbone_name: timm name of the DINOv2 backbone. The register tokens are determined by the name.
+        backbone_name: Name of the DINOv2 checkpoint with 4 registers, small, base or large. The names are timm's,
+            kept from before D5 (audit of 07/12/2026): the ViT is RF-DETR's DINOv2 class of the baselines.
         num_l2_blocks: Number of final ViT blocks that also process the queries (L2). No default: every
             configuration sets it, because it depends on the backbone size.
         query_mode: How the queries are built (§3.3): ``"selection"`` (as RF-DETR, the main model) or ``"learned"``
@@ -60,12 +66,14 @@ class EoDTConfig(ModelConfig):
             are selected.
         group_detr: Number of query groups. Only 1 (no Group-DETR) for now.
         num_windows: Global attention, no windows. Read by the data module to pad the batch.
-        positional_encoding_size: Not used by EoDT (timm interpolates its own ``pos_embed``), but read as an
-            integer by ``RFDETRModelModule.on_load_checkpoint``, where it has no effect on timm keys. It must
-            equal ``resolution // patch_size``; ``ModelConfig`` updates it when ``resolution`` is set.
+        positional_encoding_size: Not used to build EoDT (the positional embedding is resampled onto the patch grid
+            when the weights are loaded), but read by ``RFDETRModelModule.on_load_checkpoint``, which interpolates
+            every ``position_embeddings`` of a checkpoint whose grid differs from it, EoDT's included. It must equal
+            ``resolution // patch_size``, so that a checkpoint of the same configuration is never interpolated;
+            ``ModelConfig`` updates it when ``resolution`` is set.
     """
 
-    backbone_name: str = "vit_small_patch14_reg4_dinov2"
+    backbone_name: BackboneName = "vit_small_patch14_reg4_dinov2"
     num_l2_blocks: int = Field(ge=1)
     query_mode: QueryMode
     resolution: int = 576

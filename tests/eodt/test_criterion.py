@@ -5,7 +5,8 @@
 
 Covers:
 - Forward and backward on 2 coco_mini images through RF-DETR's data module: finite loss and a finite, non-zero
-  gradient on every trainable parameter, for ViT-S, ViT-B and ViT-L (§3.6).
+  gradient on every trainable parameter but ``mask_token`` of DINOv2, which the detector does not use (as in the
+  baseline), for ViT-S, ViT-B and ViT-L (§3.6).
 - One aux loss weight per L2 block but the last, with RF-DETR's coefficients, and no first-stage weights
   (§8 point 6): every loss the criterion computes is weighted.
 - ``cls_loss_coef`` set in the training configuration reaches the criterion (§3.7).
@@ -24,6 +25,8 @@ from rfdetr.models.criterion import SetCriterion
 from rfdetr.models.eodt import EoDT, EoDTConfig
 from rfdetr.models.lwdetr import build_criterion_from_config, build_model_from_config
 
+# DINOv2's masked-image-modeling token: not used by the detector, no gradient (as in the baseline)
+MASK_TOKEN = "backbone.vit.embeddings.mask_token"
 # RF-DETR's coefficients: cls_loss_coef from TrainConfig, bbox and GIoU from ModelDefaults
 BASE_WEIGHTS = {"loss_ce": 1.0, "loss_bbox": 5.0, "loss_giou": 2.0}
 
@@ -75,6 +78,9 @@ def test_forward_backward_coco_mini(
     assert torch.isfinite(loss)
     for name, param in model.named_parameters():
         assert param.requires_grad, name
+        if name == MASK_TOKEN:
+            assert param.grad is None
+            continue
         assert param.grad is not None, name
         assert torch.isfinite(param.grad).all(), name
         assert param.grad.abs().sum() > 0, name

@@ -64,8 +64,8 @@ class QuerySelection(nn.Module):
         """Select the Q patches with the highest class score and predict their boxes.
 
         Args:
-            patches: Patch tokens after L1 and ``vit.norm``, ``[B, H * W, D]`` in row-major order. They are not
-                detached: the loss of this stage also reaches the L1 blocks.
+            patches: Patch tokens after L1 and the final norm of the ViT, ``[B, H * W, D]`` in row-major order. They
+                are not detached: the loss of this stage also reaches the L1 blocks.
             grid_size: Patch grid ``(H, W)``.
 
         Returns:

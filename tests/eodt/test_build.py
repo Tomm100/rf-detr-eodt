@@ -10,7 +10,7 @@ Covers:
 - ``NestedTensor`` input, as given by RF-DETR's dataloader, with the mask ignored (§8 point 3).
 - A training configuration with variable or padded input is rejected.
 - Build and forward on ViT-S, ViT-B and ViT-L from the configuration only (§3.6); the backbone name
-  reaches the model.
+  chooses the DINOv2 checkpoint whose weights are loaded.
 
 ViT-B and ViT-L cases carry the ``gpu`` marker (slow on CPU): ``-m "not gpu"`` runs ViT-S only.
 """
@@ -18,12 +18,12 @@ ViT-B and ViT-L cases carry the ``gpu`` marker (slow on CPU): ``-m "not gpu"`` r
 from typing import Any
 
 import pytest
-import timm
 import torch
 from torch import Tensor
 
 from rfdetr.config import TrainConfig
 from rfdetr.models.eodt import EoDT, EoDTConfig
+from rfdetr.models.eodt import backbone as eodt_backbone
 from rfdetr.models.lwdetr import LWDETR, build_model_from_config
 from rfdetr.utilities.tensors import NestedTensor, nested_tensor_from_tensor_list
 
@@ -80,7 +80,7 @@ def test_resolution_reaches_model() -> None:
     model = _build(_config(resolution=640))
 
     assert model.backbone.grid_size == (40, 40)
-    assert model.backbone.vit.pos_embed.shape[1] == 40 * 40
+    assert model.backbone.vit.embeddings.position_embeddings.shape[1] == 1 + 40 * 40  # CLS first
 
 
 @pytest.mark.parametrize("num_l2_blocks", [3, 4])
@@ -90,7 +90,7 @@ def test_num_l2_blocks_reaches_model(num_l2_blocks: int) -> None:
     num_tokens = []
     hooks = [
         block.register_forward_pre_hook(lambda module, args: num_tokens.append(args[0].shape[1]))
-        for block in model.backbone.vit.blocks
+        for block in model.backbone.vit.encoder.layer
     ]
 
     with torch.no_grad():
@@ -100,7 +100,7 @@ def test_num_l2_blocks_reaches_model(num_l2_blocks: int) -> None:
             for hook in hooks:
                 hook.remove()
 
-    depth = len(model.backbone.vit.blocks)
+    depth = len(model.backbone.vit.encoder.layer)
     vit_tokens = model.backbone.num_prefix_tokens + RESOLUTION // 16 * (RESOLUTION // 16)
     first_l2_block = depth - num_l2_blocks
     assert model.backbone.num_l1_blocks == first_l2_block
@@ -120,21 +120,16 @@ def test_num_queries_reaches_model() -> None:
 
 
 def test_backbone_name_reaches_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The backbone name in the configuration is the timm model that is created.
+    """The backbone name in the configuration chooses the size of the ViT and of the DINOv2 weights loaded into it.
 
-    ``timm.create_model`` records the name it receives and then creates ViT-S, so no other weights are needed.
+    The loader records the size it receives instead of loading, so no weights are needed.
     """
-    create_model = timm.create_model
-    names = []
+    sizes = []
+    monkeypatch.setattr(eodt_backbone, "load_pretrained_dinov2", lambda encoder, size: sizes.append(size))
+    model = _build(_config(backbone_name="vit_large_patch14_reg4_dinov2"))
 
-    def record_name(name: str, **kwargs: Any) -> torch.nn.Module:
-        names.append(name)
-        return create_model("vit_small_patch14_reg4_dinov2", **kwargs)
-
-    monkeypatch.setattr(timm, "create_model", record_name)
-    _build(_config(backbone_name="vit_large_patch14_reg4_dinov2"))
-
-    assert names == ["vit_large_patch14_reg4_dinov2"]
+    assert sizes == ["large"]
+    assert (len(model.backbone.vit.encoder.layer), model.backbone.embed_dim) == (24, 1024)
 
 
 def test_nested_tensor_input() -> None:
@@ -198,8 +193,8 @@ def test_build_and_forward_sizes(backbone_name: str, num_l2_blocks: int, depth: 
         out = model(_images(2))
 
     vit = model.backbone.vit
-    assert vit.pretrained_cfg["architecture"] == backbone_name
-    assert (len(vit.blocks), vit.embed_dim) == (depth, embed_dim)
+    assert vit.config.num_register_tokens == 4
+    assert (len(vit.encoder.layer), vit.config.hidden_size) == (depth, embed_dim)
     assert model.backbone.num_l1_blocks == depth - num_l2_blocks
     assert out["pred_logits"].shape == (2, NUM_QUERIES, 91)
     assert out["pred_boxes"].shape == (2, NUM_QUERIES, 4)

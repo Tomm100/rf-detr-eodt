@@ -10,8 +10,8 @@ Covers:
 - Layer-wise learning rate and weight decay of every ViT tensor, L2 blocks included; queries and head get ``lr``.
 - Changing L2 does not change any learning rate.
 - The learning-rate values of the training configuration reach the groups (§3.7).
-- Same learning rate and weight decay as the RF-DETR Medium baseline of ``configs/baseline``, tensor by tensor,
-  registers included (decision of step 4).
+- Same learning rate and weight decay as the RF-DETR Medium baseline of ``configs/baseline``, tensor by tensor and
+  with the same tensor names, since D5 the same DINOv2 class (decision of step 4).
 - ViT-L: the decay follows its 24 blocks.
 
 The ViT-L case carries the ``gpu`` marker (slow on CPU): ``-m "not gpu"`` runs ViT-S only.
@@ -30,7 +30,6 @@ from rfdetr.config import ModelConfig, TrainConfig
 from rfdetr.models.eodt import EoDTConfig, load_configs
 from rfdetr.models.lwdetr import build_model_from_config
 from rfdetr.training.param_groups import get_param_dict
-from tests.eodt.vit_names import eodt_vit_name
 
 # TrainConfig defaults, the starting recipe of §7.1
 LR = 1e-4
@@ -39,12 +38,20 @@ LAYER_DECAY = 0.8
 COMPONENT_DECAY = 0.7
 WEIGHT_DECAY = 1e-4
 
-EMBEDDINGS = {"cls_token", "reg_token", "pos_embed", "patch_embed.proj.weight", "patch_embed.proj.bias"}
-FINAL_NORM = {"norm.weight", "norm.bias"}
-NORMS = {"norm1", "norm2", "norm"}  # module names of the LayerNorms in the timm ViT
+# names in RF-DETR's DINOv2 class, after "backbone.vit."
+EMBEDDINGS = {
+    "embeddings.cls_token",
+    "embeddings.mask_token",
+    "embeddings.register_tokens",
+    "embeddings.position_embeddings",
+    "embeddings.patch_embeddings.projection.weight",
+    "embeddings.patch_embeddings.projection.bias",
+}
+FINAL_NORM = {"layernorm.weight", "layernorm.bias"}
+NORMS = {"norm1", "norm2", "layernorm"}  # module names of the LayerNorms of the ViT
 HEAD_AND_QUERIES = ("query_feat.", "class_embed.", "bbox_embed.")
 
-_BASELINE_VIT_PREFIX = "backbone.0.encoder.encoder."  # Hugging Face DINOv2 of the baseline, see vit_names.py
+_BASELINE_VIT_PREFIX = "backbone.0.encoder.encoder."  # RF-DETR's DINOv2 class in the baseline
 # baseline without windows (step 8); windows and projector do not change the groups of the ViT
 BASELINE_YAML = Path(__file__).resolve().parents[2] / "configs" / "baseline" / "baseline_medium_nowin.yaml"
 
@@ -80,7 +87,7 @@ def _vit_layer_id(vit_name: str, depth: int) -> int:
         return 0
     if vit_name in FINAL_NORM:
         return depth + 2
-    match = re.fullmatch(r"blocks\.(\d+)\..+", vit_name)
+    match = re.fullmatch(r"encoder\.layer\.(\d+)\..+", vit_name)
     assert match, f"unexpected ViT parameter {vit_name}"
     return int(match.group(1)) + 1
 
@@ -100,7 +107,7 @@ def test_lr_and_weight_decay_per_tensor() -> None:
     """Every ViT tensor gets lr_encoder * 0.8^(depth + 2 - layer_id) * 0.7^2; queries and head get lr."""
     model, model_config = _eodt()
     by_name = _groups_by_name(model, model_config, _train_config())
-    depth = len(model.backbone.vit.blocks)
+    depth = len(model.backbone.vit.encoder.layer)
 
     for name, group in by_name.items():
         if name.startswith(HEAD_AND_QUERIES):
@@ -124,11 +131,14 @@ def test_lr_and_weight_decay_examples() -> None:
 
     for name in EMBEDDINGS:
         assert vit(name) == {"lr": pytest.approx(1.5e-4 * 0.8**14 * 0.49), "weight_decay": 0.0}, name
-    assert vit("blocks.0.attn.qkv.weight") == {"lr": pytest.approx(1.5e-4 * 0.8**13 * 0.49), "weight_decay": 1e-4}
-    assert vit("blocks.0.attn.qkv.bias")["weight_decay"] == 0.0
-    assert vit("blocks.0.norm1.weight")["weight_decay"] == 0.0
-    assert vit("blocks.11.ls1.gamma") == {"lr": pytest.approx(1.5e-4 * 0.8**2 * 0.49), "weight_decay": 1e-4}
-    assert vit("norm.weight") == {"lr": pytest.approx(7.35e-5), "weight_decay": 0.0}
+    for projection in ("query", "key", "value"):
+        weight = vit(f"encoder.layer.0.attention.attention.{projection}.weight")
+        assert weight == {"lr": pytest.approx(1.5e-4 * 0.8**13 * 0.49), "weight_decay": 1e-4}, projection
+        assert vit(f"encoder.layer.0.attention.attention.{projection}.bias")["weight_decay"] == 0.0, projection
+    assert vit("encoder.layer.0.norm1.weight")["weight_decay"] == 0.0
+    layer_scale = vit("encoder.layer.11.layer_scale1.lambda1")
+    assert layer_scale == {"lr": pytest.approx(1.5e-4 * 0.8**2 * 0.49), "weight_decay": 1e-4}
+    assert vit("layernorm.weight") == {"lr": pytest.approx(7.35e-5), "weight_decay": 0.0}
     for name in ("query_feat.weight", "class_embed.weight", "class_embed.bias", "bbox_embed.layers.2.weight"):
         assert by_name[name] == {"lr": 1e-4}, name
 
@@ -151,17 +161,19 @@ def test_train_config_reaches_groups() -> None:
     by_name = _groups_by_name(model, model_config, train_config)
 
     assert by_name["query_feat.weight"] == {"lr": 2e-4}
-    assert by_name["backbone.vit.blocks.11.attn.qkv.weight"] == {
+    assert by_name["backbone.vit.encoder.layer.11.attention.attention.query.weight"] == {
         "lr": pytest.approx(3e-4 * 0.9**2 * 0.25),
         "weight_decay": 0.05,
     }
-    assert by_name["backbone.vit.pos_embed"] == {"lr": pytest.approx(3e-4 * 0.9**14 * 0.25), "weight_decay": 0.0}
+    position = by_name["backbone.vit.embeddings.position_embeddings"]
+    assert position == {"lr": pytest.approx(3e-4 * 0.9**14 * 0.25), "weight_decay": 0.0}
 
 
 def test_same_as_baseline() -> None:
     """Every ViT tensor of the RF-DETR Medium baseline has exactly the lr and weight decay of the same EoDT tensor.
 
-    The baseline is the one of ``configs/baseline``, with its registers; ``mask_token`` has no counterpart in timm.
+    The baseline is the one of ``configs/baseline``, with its registers. Since D5 the two ViTs are the same class, so
+    the tensors have the same names, ``mask_token`` included.
     """
     train_config = _train_config()
     eodt, eodt_config = _eodt()
@@ -173,10 +185,10 @@ def test_same_as_baseline() -> None:
 
     compared = set()
     for baseline_name, baseline_group in baseline_groups.items():
-        if not baseline_name.startswith("backbone.0.encoder.") or baseline_name.endswith("mask_token"):
+        if not baseline_name.startswith("backbone.0.encoder."):
             continue  # the projector, the decoder and the heads are not part of the ViT
         assert baseline_name.startswith(_BASELINE_VIT_PREFIX), baseline_name
-        eodt_name = f"backbone.vit.{eodt_vit_name(baseline_name.removeprefix(_BASELINE_VIT_PREFIX))}"
+        eodt_name = f"backbone.vit.{baseline_name.removeprefix(_BASELINE_VIT_PREFIX)}"
         assert eodt_groups[eodt_name] == baseline_group, f"{baseline_name} -> {eodt_name}"
         compared.add(eodt_name)
 
@@ -193,7 +205,7 @@ def test_vitl_depth() -> None:
     def lr(name: str) -> float:
         return by_name[f"backbone.vit.{name}"]["lr"]
 
-    assert lr("pos_embed") == pytest.approx(1.5e-4 * 0.8**26 * 0.49)
-    assert lr("blocks.0.attn.qkv.weight") == pytest.approx(1.5e-4 * 0.8**25 * 0.49)
-    assert lr("blocks.23.attn.qkv.weight") == pytest.approx(1.5e-4 * 0.8**2 * 0.49)
-    assert lr("norm.weight") == pytest.approx(1.5e-4 * 0.49)
+    assert lr("embeddings.position_embeddings") == pytest.approx(1.5e-4 * 0.8**26 * 0.49)
+    assert lr("encoder.layer.0.attention.attention.query.weight") == pytest.approx(1.5e-4 * 0.8**25 * 0.49)
+    assert lr("encoder.layer.23.attention.attention.query.weight") == pytest.approx(1.5e-4 * 0.8**2 * 0.49)
+    assert lr("layernorm.weight") == pytest.approx(1.5e-4 * 0.49)

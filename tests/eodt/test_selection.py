@@ -18,7 +18,8 @@ Covers:
   patches.
 - Forward and backward with RF-DETR's criterion on 2 coco_mini images (test 4 of §9): finite loss, aux and first
   stage weights, gradient on every parameter but a listed few, for ViT-S, ViT-B and ViT-L.
-- The new parameters get ``lr``; ``vit.norm``, now also on the selection branch, keeps the learning rate of the ViT.
+- The new parameters get ``lr``; the final norm of the ViT, now also on the selection branch, keeps the learning rate
+  of the ViT.
 
 ViT-B and ViT-L cases carry the ``gpu`` marker (slow on CPU): ``-m "not gpu"`` runs ViT-S only.
 """
@@ -58,6 +59,8 @@ ZERO_GRADIENT = {
     for layer in (0, 1)
     for kind in ("weight", "bias")
 }
+# DINOv2's masked-image-modeling token: not used by the detector, no gradient (as in the baseline)
+MASK_TOKEN = "backbone.vit.embeddings.mask_token"
 
 
 def _config(**overrides: Any) -> EoDTConfig:
@@ -85,8 +88,8 @@ def _images(batch_size: int = 2) -> Tensor:
 
 
 def _patches(model: EoDT, x: Tensor) -> Tensor:
-    """Patch tokens after L1 and vit.norm, the input of the first stage."""
-    return model.backbone.vit.norm(model.backbone.forward_l1(x)[:, model.backbone.num_prefix_tokens :])
+    """Patch tokens after L1 and the final norm of the ViT, the input of the first stage."""
+    return model.backbone.norm(model.backbone.forward_l1(x)[:, model.backbone.num_prefix_tokens :])
 
 
 def _reference(boxes_b0: Tensor, offset: Tensor) -> Tensor:
@@ -230,7 +233,7 @@ def test_final_loss_does_not_reach_first_stage() -> None:
 
 
 def test_first_stage_loss_reaches_l1() -> None:
-    """The loss of the first stage reaches its heads, vit.norm and every parameter of the L1 blocks.
+    """The loss of the first stage reaches its heads, the final norm and every parameter of the L1 blocks.
 
     The detach is on b0 only, as in RF-DETR, where this loss also reaches the backbone. It does not reach the L2
     blocks, the queries or the final head.
@@ -245,14 +248,14 @@ def test_first_stage_loss_reaches_l1() -> None:
         "selection.enc_output_norm.weight",
         "selection.enc_out_class_embed.weight",
         "selection.enc_out_bbox_embed.layers.2.weight",
-        "backbone.vit.norm.weight",
+        "backbone.vit.layernorm.weight",
     ):
         assert model.get_parameter(name).grad.abs().sum() > 0, name
     backbone = model.backbone
-    for block in backbone.vit.blocks[: backbone.num_l1_blocks]:
+    for block in backbone.vit.encoder.layer[: backbone.num_l1_blocks]:
         for name, param in block.named_parameters():
             assert param.grad is not None and param.grad.abs().sum() > 0, name
-    for block in backbone.vit.blocks[backbone.num_l1_blocks :]:
+    for block in backbone.vit.encoder.layer[backbone.num_l1_blocks :]:
         assert all(param.grad is None for param in block.parameters())
     for name in ("query_feat.weight", "refpoint_embed.weight", "class_embed.weight", "bbox_embed.layers.2.weight"):
         assert model.get_parameter(name).grad is None, name
@@ -295,8 +298,8 @@ def test_zero_delta_box_is_reference() -> None:
 def test_l2_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
     """L2 gets the raw L1 tokens and, as queries, query_feat plus the encoding of the reference.
 
-    ``vit.norm`` is on the selection branch only. The encoding is ``ref_point_head`` on the sine embedding of the
-    reference with D / 2 frequencies per coordinate, as RF-DETR's decoder computes ``query_pos``.
+    The final norm of the ViT is on the selection branch only. The encoding is ``ref_point_head`` on the sine
+    embedding of the reference with D / 2 frequencies per coordinate, as RF-DETR's decoder computes ``query_pos``.
     """
     model = _build().eval()
     _randomize_first_stage_boxes(model)
@@ -413,13 +416,16 @@ def test_forward_backward_coco_mini(
     assert torch.isfinite(loss)
     for name, param in model.named_parameters():
         assert param.requires_grad, name
+        if name == MASK_TOKEN:
+            assert param.grad is None
+            continue
         assert param.grad is not None, name
         assert torch.isfinite(param.grad).all(), name
         assert bool(param.grad.abs().sum() > 0) == (name not in ZERO_GRADIENT), name
 
 
 def test_new_parameters_get_lr() -> None:
-    """First stage, queries, reference and head get lr; vit.norm keeps the learning rate of the final ViT norm."""
+    """First stage, queries, reference and head get lr; the final norm of the ViT keeps its learning rate."""
     config = _config()
     model = _build(config)
     groups = get_param_dict(_namespace_from_configs(config, TrainConfig(dataset_dir=".", multi_scale="off")), model)
@@ -430,4 +436,4 @@ def test_new_parameters_get_lr() -> None:
     for name, group in by_name.items():
         if name.startswith(NEW_PARAMETERS):
             assert group == {"lr": 1e-4}, name
-    assert by_name["backbone.vit.norm.weight"] == {"lr": pytest.approx(1.5e-4 * 0.7**2), "weight_decay": 0.0}
+    assert by_name["backbone.vit.layernorm.weight"] == {"lr": pytest.approx(1.5e-4 * 0.7**2), "weight_decay": 0.0}
