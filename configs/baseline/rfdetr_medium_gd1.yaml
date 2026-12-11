@@ -1,0 +1,73 @@
+# RF-DETR Medium as published (DINOv2-S without registers), trained with our recipe and one group of queries: run 9 of
+# phase 1 (call of 03/12/2026, point 43). Copy of rfdetr_medium_gd13.yaml with only group_detr, output_dir and run
+# changed (checked by tests/eodt/test_phase1_yaml.py): against it, only Group DETR changes; against
+# baseline_medium_win_lrcd1.yaml, only the registers. See rfdetr_medium_gd13.yaml for what still differs from the
+# published model.
+# Read by rfdetr.models.eodt.load_configs, not by `rfdetr fit` (§3.7).
+#
+# Written as the configurations hold them: "off" between quotes (bare off is the boolean false) and floats
+# with a dot (pyyaml reads 1e-4 as a string). TrainConfig would convert both, but the tests compare file and
+# configuration value by value.
+
+model:
+  model_config:
+    class_path: rfdetr.models.eodt.PublishedMediumConfig
+    init_args:
+      # RFDETRMediumConfig, field by field
+      encoder: dinov2_windowed_small  # DINOv2-S without registers, as the published checkpoint
+      out_feature_indexes: [3, 6, 9, 12]
+      resolution: 576
+      patch_size: 16  # pretrained DINOv2 resampled from patch 14 with timm's functions, as the baseline
+      positional_encoding_size: 36  # resolution / patch_size
+      num_windows: 2
+      projector: true  # MultiScaleProjector of RF-DETR, as published
+      projector_scale: [P4]
+      hidden_dim: 256
+      dec_layers: 4
+      sa_nheads: 8
+      ca_nheads: 16
+      dec_n_points: 2
+      num_queries: 300
+      num_classes: 90  # COCO: 91 logits
+      group_detr: 1  # the only change: no Group DETR, as the baseline
+  train_config:
+    class_path: rfdetr.config.TrainConfig
+    init_args:
+      dataset_file: coco
+      dataset_dir: /leonardo_scratch/fast/IscrC_EoDT/coco
+      output_dir: /leonardo_work/IscrC_EoDT/tcentonz/runs/rfdetr_medium_gd1
+      # input and augmentation (§7.0)
+      multi_scale: "off"
+      square_resize_div_64: true
+      augmentation_backend: torchvision
+      # optimization (§7.1)
+      lr: 1.0e-4
+      lr_encoder: 1.5e-4
+      lr_vit_layer_decay: 0.8
+      lr_component_decay: 1.0  # step 11 (1): no factor on ViT and decoder
+      weight_decay: 1.0e-4
+      clip_max_norm: 0.1
+      lr_scheduler: cosine
+      warmup_epochs: 1
+      epochs: 12
+      batch_size: 4  # per GPU
+      grad_accum_steps: 1
+      cls_loss_coef: 1.0
+      use_ema: true
+      ema_decay: 0.993
+      amp_dtype: bf16
+      seed: 0
+      # evaluation (§6): COCO maxDets, applied per image and class; PostProcess keeps num_select = 300
+      # detections per image. The same for EoDT and baseline
+      eval_max_dets: 100
+      # logging (§7.3): W&B offline on the compute nodes, synced from the login node. scripts/leonardo/train.sh
+      # sets WANDB_RUN_ID to the name of this file, so that the jobs of a resumed run continue the same W&B run
+      wandb: true
+      project: eodt
+      run: rfdetr_medium_gd1
+      tensorboard: false  # W&B and metrics.csv already hold the curves
+      # hardware (Leonardo)
+      devices: 4
+      num_nodes: 1
+      strategy: ddp
+      num_workers: 7  # per GPU: one core per GPU left to the main process

@@ -126,6 +126,21 @@ class PublishedMediumConfig(BaselineConfig):
     group_detr: int  # type: ignore[assignment]
 
 
+class GroupDetrBaselineConfig(BaselineConfig):
+    """Architecture configuration of the baseline trained with RF-DETR's Group DETR.
+
+    The baseline of :class:`BaselineConfig` (DINOv2 with registers) with the number of query groups written in the
+    YAML file: the run that changes only Group DETR with respect to a ring of the baseline (13 groups, RF-DETR's
+    default, on ``baseline_medium_win_lrcd1.yaml``). Its own class keeps :class:`BaselineConfig` at one group, so the
+    rings of the baseline stay without Group DETR (§5). Evaluation and inference use the first group.
+
+    Attributes:
+        group_detr: Number of query groups during training, written in the YAML file.
+    """
+
+    group_detr: int  # type: ignore[assignment]
+
+
 class LinearProjector(nn.Module):
     """Projector of the baseline without RF-DETR's ``MultiScaleProjector`` (EODT_SPEC.md §5).
 

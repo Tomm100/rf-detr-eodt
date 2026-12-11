@@ -6,6 +6,7 @@
 from rfdetr.models.eodt.backbone import EoDTBackbone
 from rfdetr.models.eodt.baseline import (
     BaselineConfig,
+    GroupDetrBaselineConfig,
     LinearProjector,
     PublishedMediumConfig,
     UpperBoundConfig,
@@ -23,6 +24,7 @@ __all__ = [
     "EoDT",
     "EoDTBackbone",
     "EoDTConfig",
+    "GroupDetrBaselineConfig",
     "LinearProjector",
     "PublishedMediumConfig",
     "UpperBoundConfig",
