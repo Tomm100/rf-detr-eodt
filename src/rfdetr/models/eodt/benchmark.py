@@ -220,7 +220,8 @@ def _components(model: nn.Module) -> dict[str, list[str]]:
             ],
             "vit_l2": [f"backbone.vit.encoder.layer.{i}" for i in blocks[l1:]],
             "first_stage": ["selection", "ref_point_head"],  # absent with learned queries
-            "heads": ["class_embed", "bbox_embed"],
+            # with learned queries EoDT._predict calls the layers of bbox_embed one by one (last one in fp32)
+            "heads": ["class_embed", *(f"bbox_embed.layers.{i}" for i in range(len(model.bbox_embed.layers)))],
         }
     return {  # LWDETR; the first stage has one module per group in a ModuleList, and inference runs the first one
         "vit": ["backbone.0.encoder"],

@@ -19,6 +19,7 @@ import math
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
 from rfdetr.models.eodt.backbone import EoDTBackbone
@@ -175,9 +176,19 @@ class EoDT(nn.Module):
         return tokens, queries, reference, {"pred_logits": enc_logits, "pred_boxes": enc_boxes}
 
     def _predict(self, hs: Tensor, reference: Tensor | None) -> tuple[Tensor, Tensor]:
-        """Apply the shared head to normalized query states ``[..., Q, D]``: class logits and cxcywh boxes."""
+        """Apply the shared head to normalized query states ``[..., Q, D]``: class logits and cxcywh boxes.
+
+        With ``learned`` the last layer of ``bbox_embed`` and the sigmoid run in fp32 outside autocast: in bf16 the
+        sigmoid in [0.5, 1) has a step of 1/256, about 2.5 px at 640 px (D7 of the audit of 07/12/2026). With
+        ``selection`` the box is the fp32 reference plus a delta, as in RF-DETR, and is already fp32.
+        """
         outputs_class = self.class_embed(hs)
         if reference is None:  # learned: absolute box
-            return outputs_class, self.bbox_embed(hs).sigmoid()
+            x = hs
+            for layer in self.bbox_embed.layers[:-1]:  # under autocast, as MLP.forward
+                x = F.relu(layer(x))
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                boxes = self.bbox_embed.layers[-1](x.float()).sigmoid()
+            return outputs_class, boxes
         # always with respect to the reference, as lite_refpoint_refine in RF-DETR
         return outputs_class, reparam_boxes(self.bbox_embed(hs), reference)
