@@ -1,5 +1,6 @@
-# fp16 variant of a100_cudagraphs.yaml, only for EoDT-S selection and baseline_medium_win (scripts/leonardo/benchmark.sh
-# with PROTOCOL_FP16, benchmark_debug.sh): Niccolò measures in fp16, the protocol of the thesis is bf16 as in training.
+# fp16 variant of a100_cudagraphs.yaml: every model of scripts/leonardo/benchmark.sh with PROTOCOL_FP16, each right
+# after its bf16 run; EoDT-S selection and baseline_medium_win in benchmark_debug.sh. Niccolò measures in fp16
+# (decided on 03/12/2026: the latencies in fp16 too); training is in bf16.
 # It differs from a100_cudagraphs.yaml only in amp_dtype.
 # Read by rfdetr.models.eodt.benchmark.load_benchmark_config: every key is required, an unknown one is an error.
 #

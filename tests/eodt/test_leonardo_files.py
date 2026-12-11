@@ -230,14 +230,15 @@ UNTRAINED_MODELS = {
     "baseline_vitl_576_maxdec_noproj_lrcd1.yaml",
     *(f"rfdetr_table7_{size}.yaml" for size in ("xl", "2xl", "max")),
 }
+# the models of benchmark_debug.sh, in bf16 and in fp16
 FP16_MODELS = ["configs/eodt/eodt_vits_576_l2-3_selection.yaml", "configs/baseline/baseline_medium_win.yaml"]
 BENCHMARK_VENV = "/leonardo_scratch/fast/IscrC_EoDT/tcentonz/eodt-bench-venv"
 
 
 def benchmark_lists(script: str) -> dict[str, list[str]]:
-    """The lists of models of a benchmark job: MODELS, PUBLISHED, UNTRAINED and FP16_MODELS."""
+    """The lists of models of a benchmark job: MODELS, PUBLISHED and UNTRAINED."""
     lists = {}
-    for name in ("MODELS", "UNTRAINED", "FP16_MODELS"):
+    for name in ("MODELS", "UNTRAINED"):
         found = re.search(rf'^{name}="\n(?P<paths>.*?)\n"', script, flags=re.DOTALL | re.M)
         assert found is not None, name
         lists[name] = found["paths"].split()
@@ -245,6 +246,19 @@ def benchmark_lists(script: str) -> dict[str, list[str]]:
     assert published is not None
     lists["PUBLISHED"] = published["names"].split()
     return lists
+
+
+def measure_function(script: str) -> list[str]:
+    """The commands of the function ``measure`` of a benchmark job, one per line, without indentation."""
+    pattern = r"^measure\(\) \{\n    local name=\$1\n    shift\n(?P<body>.*?)\n\}\n"
+    body = re.search(pattern, script, flags=re.DOTALL | re.M)
+    assert body is not None
+    return [line.strip() for line in body["body"].splitlines()]
+
+
+def measures(script: str) -> list[str]:
+    """The arguments of every call of ``measure`` in a benchmark job, in order."""
+    return re.findall(r"^    measure (.*)$", script, flags=re.M)
 
 
 def _usage_exports(script: str) -> list[dict[str, str]]:
@@ -261,8 +275,9 @@ def test_benchmark_job() -> None:
     EoDT and the three rings of the baseline from their YAML files, every published checkpoint of RF-DETR, whose
     weights prepare_offline.sh downloads into RF_HOME with their MD5, and the models without trained weights: EoDT
     selection and learned on ViT-B and ViT-L, the rings of the baselines on ViT-B (decoder of the 2XL) and on ViT-L
-    (decoders of the 2XL and of the Max), and the architectures of RF-DETR's Table 7: 24 models. With PROTOCOL_FP16 also
-    EoDT-S selection and baseline_medium_win in fp16. The defaults are the first protocol and the venv of training.
+    (decoders of the 2XL and of the Max), and the architectures of RF-DETR's Table 7: 24 models. With PROTOCOL_FP16
+    every model is measured in fp16 too, right after its run with the protocol (<model>_fp16.json): 48 runs, within
+    a limit of 4 hours. The defaults are the first protocol and the venv of training.
     """
     script = (ROOT / "scripts" / "leonardo" / "benchmark.sh").read_text(encoding="utf-8")
     lists = benchmark_lists(script)
@@ -270,7 +285,19 @@ def test_benchmark_job() -> None:
 
     assert "#SBATCH --exclusive" in script and "#SBATCH --qos" not in script  # reserved node, normal queue
     assert "PROTOCOL=${PROTOCOL:-configs/benchmark/a100.yaml}" in script
-    assert "PROTOCOL_FP16=${PROTOCOL_FP16:-}" in script and 'if [ -n "$PROTOCOL_FP16" ]; then' in script
+    assert "PROTOCOL_FP16=${PROTOCOL_FP16:-}" in script and "#SBATCH --time=04:00:00\n" in script
+    assert measure_function(script) == [
+        'srun python scripts/eodt/benchmark.py run "$PROTOCOL" "$@" --output "$OUT/$name.json"',
+        'if [ -n "$PROTOCOL_FP16" ]; then',
+        'srun python scripts/eodt/benchmark.py run "$PROTOCOL_FP16" "$@" --output "$OUT/${name}_fp16.json"',
+        "fi",
+    ]
+    assert measures(script) == [
+        '"$name" --model "$yaml" "${weights[@]}"',
+        '"rfdetr_$size" --published "$size"',
+        '"$(basename "$yaml" .yaml)" --model "$yaml"',
+    ]
+    assert "FP16_MODELS" not in script and script.count("srun ") == 2  # every run goes through measure
     paths = lists["MODELS"]
     assert {Path(path).parent.name for path in paths} == {"eodt", "baseline"}
     assert {Path(path).name for path in paths if "baseline" in path} == {
@@ -278,7 +305,6 @@ def test_benchmark_job() -> None:
     }
     assert {Path(path).name for path in lists["UNTRAINED"]} == UNTRAINED_MODELS
     assert len(paths) + len(lists["PUBLISHED"]) + len(lists["UNTRAINED"]) == 24
-    assert lists["FP16_MODELS"] == FP16_MODELS
     for path in paths + lists["UNTRAINED"]:
         load_configs(ROOT / path)
     assert lists["PUBLISHED"] == list(PUBLISHED)

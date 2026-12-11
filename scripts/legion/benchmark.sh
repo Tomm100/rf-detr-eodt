@@ -6,13 +6,13 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
-#SBATCH --time=03:00:00
+#SBATCH --time=04:00:00
 #SBATCH --output=/home/tcentonze/runs/slurm/%x-%j.out
 #
 # Latency benchmark of EODT_SPEC.md §6 on one H200 of Legion, with the compiler settings of Niccolò
 # (configs/benchmark/h200.yaml) and PyTorch 2.14.1 + cu126 (conda environment ~/envs/eodt-bench, env.sh). The same 24
-# models as scripts/leonardo/benchmark.sh, each in its own process, plus EoDT-S selection and baseline_medium_win in fp16
-# (configs/benchmark/h200_fp16.yaml, <model>_fp16.json). From ~/rf-detr-eodt on the login node, after
+# models as scripts/leonardo/benchmark.sh, each in its own process, and each also in fp16 right after
+# (configs/benchmark/h200_fp16.yaml, <model>_fp16.json): 48 runs. From ~/rf-detr-eodt on the login node, after
 # prepare_offline.sh:
 #
 #   sbatch scripts/legion/benchmark.sh
@@ -24,8 +24,8 @@
 # other GPUs share memory bandwidth and PCIe: the measures can be noisier than on Leonardo's reserved node, and the
 # test of step 13 (two jobs, mean latencies within 2%) measures it.
 #
-# Time limit: 3 hours, provisional, the same as scripts/leonardo/benchmark.sh (rough estimate: 1-1.5 hours for the 26
-# runs). When the full benchmark on the A100 with the new protocol (job 65831105) gives the real times, lower it on the
+# Time limit: 4 hours, provisional, the same as scripts/leonardo/benchmark.sh (rough estimate: ~3-3.5 minutes per run,
+# ~2.5-3 hours for the 48 runs). When a full benchmark with the new protocol gives the real times, lower it on the
 # job waiting in the queue, since a shorter limit enters the queue earlier (the partition allows 1 day):
 #
 #   scontrol update JobId=<job id> TimeLimit=<hh:mm:ss>
@@ -71,10 +71,6 @@ configs/baseline/rfdetr_table7_xl.yaml
 configs/baseline/rfdetr_table7_2xl.yaml
 configs/baseline/rfdetr_table7_max.yaml
 "
-FP16_MODELS="
-configs/eodt/eodt_vits_576_l2-3_selection.yaml
-configs/baseline/baseline_medium_win.yaml
-"
 # a misspelt file stops the job before the GPU is used
 for yaml in "$@"; do
     [ -f "$yaml" ] || { echo "$yaml not found" >&2; exit 1; }
@@ -86,6 +82,14 @@ which gcc
 gcc --version | head -1
 # srun gives each process the cores of sbatch explicitly: recent Slurm versions do not pass --cpus-per-task to srun
 RUN=(srun --cpus-per-task="$SLURM_CPUS_PER_TASK" python scripts/eodt/benchmark.py run)
+# measure <record name> <arguments of benchmark.py that choose the model>: one process with h200.yaml, then one in
+# fp16 right after it, so that the two precisions of a model are measured close in time on the shared node
+measure() {
+    local name=$1
+    shift
+    "${RUN[@]}" $PROTOCOL "$@" --output "$OUT/$name.json"
+    "${RUN[@]}" $PROTOCOL_FP16 "$@" --output "$OUT/${name}_fp16.json"
+}
 if [ $# -gt 0 ]; then
     for yaml in "$@"; do
         "${RUN[@]}" $PROTOCOL --model "$yaml" --output "$OUT/$(basename "$yaml" .yaml).json"
@@ -94,12 +98,9 @@ if [ $# -gt 0 ]; then
     exit 0
 fi
 for yaml in $MODELS $UNTRAINED; do
-    "${RUN[@]}" $PROTOCOL --model "$yaml" --output "$OUT/$(basename "$yaml" .yaml).json"
+    measure "$(basename "$yaml" .yaml)" --model "$yaml"
 done
 for size in $PUBLISHED; do
-    "${RUN[@]}" $PROTOCOL --published "$size" --output "$OUT/rfdetr_$size.json"
-done
-for yaml in $FP16_MODELS; do
-    "${RUN[@]}" $PROTOCOL_FP16 --model "$yaml" --output "$OUT/$(basename "$yaml" .yaml)_fp16.json"
+    measure "rfdetr_$size" --published "$size"
 done
 echo "records in $OUT"

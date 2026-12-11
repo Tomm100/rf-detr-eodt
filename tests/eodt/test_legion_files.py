@@ -5,9 +5,9 @@
 
 The jobs run only on Legion; on the PC these tests check that:
 - ``benchmark.sh`` asks for one H200 of the shared node with its share of cores and memory (no --exclusive, no
-  --account), with a provisional time limit of 3 hours, prints GPU, CUDA libraries and gcc, and measures the same models of
-  ``scripts/leonardo/benchmark.sh`` with ``h200.yaml``, plus the two runs in ``h200_fp16.yaml``; given YAML files as
-  arguments, it measures only those;
+  --account), with a provisional time limit of 4 hours, prints GPU, CUDA libraries and gcc, and measures the same models of
+  ``scripts/leonardo/benchmark.sh`` with ``h200.yaml`` and, right after each, with ``h200_fp16.yaml``; given YAML files
+  as arguments, it measures only those, with ``h200.yaml``;
 - ``env.sh`` loads gcc from the module of the cluster and activates the conda environment in the home without the
   initialization of the shell, with the caches of the offline jobs;
 - ``prepare_offline.sh`` puts in the cache the same DINOv2 weights as Leonardo's (its Python code runs here for ViT-S,
@@ -25,7 +25,7 @@ from pathlib import Path
 
 from rfdetr.models.eodt import load_configs
 
-from tests.eodt.test_leonardo_files import FP16_MODELS, benchmark_lists, list_branch
+from tests.eodt.test_leonardo_files import benchmark_lists, list_branch, measure_function, measures
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGION = ROOT / "scripts" / "legion"
@@ -41,27 +41,32 @@ def _read(name: str) -> str:
 
 
 def test_benchmark_job_resources() -> None:
-    """One H200 of the shared node with 16 logical CPUs (8 physical cores), 64 GB and a provisional limit of 3 hours."""
+    """One H200 of the shared node with 16 logical CPUs (8 physical cores), 64 GB and a provisional limit of 4 hours."""
     script = _read("benchmark.sh")
 
     assert "#SBATCH --partition=gpu_h200\n" in script
     for option in ("--nodes=1", "--ntasks=1", "--gres=gpu:1", "--cpus-per-task=16", "--mem=64G"):
         assert f"#SBATCH {option}\n" in script, option
     # provisional, as Leonardo's full job: lowered with scontrol update once the A100 job gives the real times
-    assert "#SBATCH --time=03:00:00\n" in script and "scontrol update JobId=" in script
+    assert "#SBATCH --time=04:00:00\n" in script and "scontrol update JobId=" in script
     assert "#SBATCH --exclusive" not in script and "#SBATCH --account" not in script
     assert "#SBATCH --output=/home/tcentonze/runs/slurm/%x-%j.out\n" in script
     assert 'RUN=(srun --cpus-per-task="$SLURM_CPUS_PER_TASK" python scripts/eodt/benchmark.py run)' in script
 
 
 def test_benchmark_job_models() -> None:
-    """The same models as the full job of Leonardo, with the H200 protocols, after GPU, CUDA libraries and gcc."""
+    """The models of Leonardo's full job, each with h200.yaml then h200_fp16.yaml, after GPU, CUDA and gcc."""
     script = _read("benchmark.sh")
     leonardo = (ROOT / "scripts" / "leonardo" / "benchmark.sh").read_text(encoding="utf-8")
     lists = benchmark_lists(script)
 
     assert lists == benchmark_lists(leonardo)
-    assert lists["FP16_MODELS"] == FP16_MODELS
+    assert measure_function(script) == [
+        '"${RUN[@]}" $PROTOCOL "$@" --output "$OUT/$name.json"',
+        '"${RUN[@]}" $PROTOCOL_FP16 "$@" --output "$OUT/${name}_fp16.json"',
+    ]
+    assert measures(script) == ['"$(basename "$yaml" .yaml)" --model "$yaml"', '"rfdetr_$size" --published "$size"']
+    assert "FP16_MODELS" not in script
     assert "PROTOCOL=configs/benchmark/h200.yaml\n" in script
     assert "PROTOCOL_FP16=configs/benchmark/h200_fp16.yaml\n" in script
     for path in ("configs/benchmark/h200.yaml", "configs/benchmark/h200_fp16.yaml"):

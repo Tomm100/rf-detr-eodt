@@ -7,7 +7,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=03:00:00
+#SBATCH --time=04:00:00
 #SBATCH --output=/leonardo_work/IscrC_EoDT/tcentonz/runs/slurm/%x-%j.out
 #
 # Latency benchmark of EODT_SPEC.md §6 (step 13). It measures every model on one A100 with the protocol of a YAML file
@@ -21,7 +21,8 @@
 #
 # measures them with the first protocol, configs/benchmark/a100.yaml (PyTorch 2.6, no CUDA graphs). The protocol with
 # the compiler settings of Niccolò needs the venv of the benchmark (PyTorch 2.14.1, requirements-benchmark.txt) and the
-# python module only; PROTOCOL_FP16 adds EoDT-S selection and baseline_medium_win in fp16 (<model>_fp16.json):
+# python module only; PROTOCOL_FP16 measures every model in fp16 too, right after its run with the protocol, so that the
+# two precisions of a model are measured close in time (<model>_fp16.json):
 #
 #   sbatch --export=ALL,PROTOCOL=configs/benchmark/a100_cudagraphs.yaml,PROTOCOL_FP16=configs/benchmark/a100_cudagraphs_fp16.yaml,EODT_VENV=/leonardo_scratch/fast/IscrC_EoDT/tcentonz/eodt-bench-venv,EODT_MODULES=python scripts/leonardo/benchmark.sh
 #
@@ -31,16 +32,21 @@
 #
 #   sbatch --export=ALL,CHECKPOINT=last_ema.pth scripts/leonardo/benchmark.sh
 #
+# The EoDT checkpoints in the output_dir of MODELS were trained with timm's ViT, before the audit of 07/12/2026: they
+# do not load in the current code (scripts/eodt/convert_checkpoint.py converts them, and a selection one computes the
+# same only at commit ad16dd91). Without CHECKPOINT every model is measured with the current code.
+#
 # The records go to runs/benchmark/<job id>/<model>.json. The test of step 13 runs the job twice with the same protocol
 # and compares the two jobs (same parameters and MACs, mean latencies within 2%):
 #
 #   python scripts/eodt/benchmark.py compare /leonardo_work/IscrC_EoDT/tcentonz/runs/benchmark/<job 1> \
 #       /leonardo_work/IscrC_EoDT/tcentonz/runs/benchmark/<job 2>
 #
-# Time limit: 24 models (+ 2 in fp16), each with two compilations (the second for the check with the same top-Q) and
-# 500 + 5000 forward passes. The job of 12/11/2026 took 30 minutes for 14 models with a100.yaml, about 2 minutes per
-# model: ~55 minutes for 26. With CUDA graphs and combo kernels the compilation is longer and still unmeasured (see the
-# job of benchmark_debug.sh): 3 hours leave a margin of 3x.
+# Time limit: 24 models, 48 runs with PROTOCOL_FP16, each with two compilations (the second for the check with the same
+# top-Q) and 500 + 5000 forward passes. With a100.yaml a run took 2-2.7 minutes (30 minutes for 14 models on 12/11/2026,
+# 45 for 17 on 16/11/2026); with CUDA graphs and combo kernels the compilation is longer: ~3-3.5 minutes per run, so
+# ~2.5-3 hours for 48 runs. 4 hours leave a margin of 30-60%; lower it on the job waiting in the queue
+# (scontrol update JobId=<job id> TimeLimit=<hh:mm:ss>) once a full job with the new protocol gives the real times.
 set -eo pipefail
 source /leonardo_work/IscrC_EoDT/tcentonz/rf-detr-eodt/scripts/leonardo/env.sh
 
@@ -76,11 +82,16 @@ configs/baseline/rfdetr_table7_xl.yaml
 configs/baseline/rfdetr_table7_2xl.yaml
 configs/baseline/rfdetr_table7_max.yaml
 "
-# fp16 with PROTOCOL_FP16, for the comparison with Niccolò's precision
-FP16_MODELS="
-configs/eodt/eodt_vits_576_l2-3_selection.yaml
-configs/baseline/baseline_medium_win.yaml
-"
+# measure <record name> <arguments of benchmark.py that choose the model>: one process with the protocol and, with
+# PROTOCOL_FP16, one in fp16 right after it
+measure() {
+    local name=$1
+    shift
+    srun python scripts/eodt/benchmark.py run "$PROTOCOL" "$@" --output "$OUT/$name.json"
+    if [ -n "$PROTOCOL_FP16" ]; then
+        srun python scripts/eodt/benchmark.py run "$PROTOCOL_FP16" "$@" --output "$OUT/${name}_fp16.json"
+    fi
+}
 
 nvidia-smi
 python scripts/eodt/cuda_env.py
@@ -91,23 +102,12 @@ for yaml in $MODELS; do
     if [ -n "$CHECKPOINT" ]; then
         weights=(--checkpoint "$WORK_DIR/runs/$name/$CHECKPOINT")
     fi
-    srun python scripts/eodt/benchmark.py run "$PROTOCOL" --model "$yaml" "${weights[@]}" --output "$OUT/$name.json"
+    measure "$name" --model "$yaml" "${weights[@]}"
 done
 for size in $PUBLISHED; do
-    srun python scripts/eodt/benchmark.py run "$PROTOCOL" --published "$size" --output "$OUT/rfdetr_$size.json"
+    measure "rfdetr_$size" --published "$size"
 done
 for yaml in $UNTRAINED; do
-    srun python scripts/eodt/benchmark.py run "$PROTOCOL" --model "$yaml" --output "$OUT/$(basename "$yaml" .yaml).json"
+    measure "$(basename "$yaml" .yaml)" --model "$yaml"
 done
-if [ -n "$PROTOCOL_FP16" ]; then
-    for yaml in $FP16_MODELS; do
-        name=$(basename "$yaml" .yaml)
-        weights=()
-        if [ -n "$CHECKPOINT" ]; then
-            weights=(--checkpoint "$WORK_DIR/runs/$name/$CHECKPOINT")
-        fi
-        srun python scripts/eodt/benchmark.py run "$PROTOCOL_FP16" --model "$yaml" "${weights[@]}" \
-            --output "$OUT/${name}_fp16.json"
-    done
-fi
 echo "records in $OUT"
