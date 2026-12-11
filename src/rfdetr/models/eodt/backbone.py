@@ -8,13 +8,17 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
+import torch.nn.functional as F
 from torch import Tensor, nn
 
 from rfdetr.models.backbone.dinov2 import get_config
 from rfdetr.models.backbone.dinov2_with_windowed_attn import (
     WindowedDinov2WithRegistersBackbone,
     WindowedDinov2WithRegistersConfig,
+    WindowedDinov2WithRegistersLayer,
 )
 from rfdetr.models.eodt.dinov2_weights import load_pretrained_dinov2
 
@@ -27,6 +31,62 @@ DINOV2_SIZES = {
 }
 
 
+class L2Block(WindowedDinov2WithRegistersLayer):
+    """Block of RF-DETR's DINOv2 class for L2: ``query_pos`` on the inputs of Q and K of the queries (D1).
+
+    As ``with_pos_embed`` in the decoder layer of RF-DETR (``q = k = tgt + query_pos``, ``v = tgt``), the position of
+    the queries is added to the tensor that the Q and K projections read: in this pre-norm block, the output of
+    ``norm1``. V reads ``norm1`` without it, and the residual stream never gets it; the other tokens are unchanged
+    (D1 of the audit of 07/12/2026). Same parameters as the DINOv2 block: the attention is written out only to give Q
+    and K an input different from V, with the SDPA call of ``Dinov2WithRegistersSdpaSelfAttention``.
+    """
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        output_attentions: bool = False,
+        run_full_attention: bool = False,
+        *,
+        query_pos: Tensor | None = None,
+    ) -> Any:
+        """Run the block on ``[queries, CLS, registers, patches]``.
+
+        Args:
+            hidden_states: Tokens of shape ``[B, Q + T, D]``, the queries first.
+            output_attentions: As the DINOv2 block; used only without ``query_pos``.
+            run_full_attention: As the DINOv2 block; used only without ``query_pos`` (EoDT has one window).
+            query_pos: Position of the queries ``[B, Q, D]``. ``None`` runs the DINOv2 block as it is: the ViT
+                without queries and the ``learned`` queries.
+
+        Returns:
+            A tuple with the tokens ``[B, Q + T, D]`` first, as the DINOv2 block.
+        """
+        if query_pos is None:
+            return super().forward(hidden_states, output_attentions, run_full_attention)
+        num_queries = query_pos.shape[1]
+        normed = self.norm1(hidden_states)
+        with_pos = torch.cat((normed[:, :num_queries] + query_pos, normed[:, num_queries:]), dim=1)
+        attention = self.attention.attention
+        query = attention.transpose_for_scores(attention.query(with_pos))
+        key = attention.transpose_for_scores(attention.key(with_pos))
+        value = attention.transpose_for_scores(attention.value(normed))
+        context = F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            None,
+            attention.attention_probs_dropout_prob if attention.training else 0.0,
+            is_causal=False,
+            scale=None,
+        )
+        context = context.permute(0, 2, 1, 3).contiguous()
+        context = context.view(context.size()[:-2] + (attention.all_head_size,))
+        attention_output = self.layer_scale1(self.attention.output(context, normed))
+        hidden_states = self.drop_path(attention_output) + hidden_states  # first residual, without query_pos
+        layer_output = self.layer_scale2(self.mlp(self.norm2(hidden_states)))
+        return (self.drop_path(layer_output) + hidden_states,)
+
+
 class EoDTBackbone(nn.Module):
     """DINOv2 with 4 registers in RF-DETR's class, with global attention and a configurable patch size.
 
@@ -36,7 +96,8 @@ class EoDTBackbone(nn.Module):
     of timm. Images are expected to be already normalized by the dataloader.
 
     The blocks are split into L1 (ViT tokens only) and the last L2 blocks, where the queries are prepended to the ViT
-    tokens and share their full attention.
+    tokens and share their full attention. The L2 blocks are :class:`L2Block`: with ``selection`` they add the
+    position of the queries to the inputs of Q and K.
 
     Args:
         backbone_name: Name of the DINOv2 checkpoint, a key of :data:`DINOV2_SIZES`.
@@ -74,10 +135,17 @@ class EoDTBackbone(nn.Module):
             out_features=[f"stage{depth}"],  # the last block, as the baseline without projector
         )
         self.vit = WindowedDinov2WithRegistersBackbone(WindowedDinov2WithRegistersConfig(**config))
-        if pretrained:
-            load_pretrained_dinov2(self.vit, size)
         self.num_l2_blocks = num_l2_blocks
         self.num_l1_blocks = depth - num_l2_blocks
+        # The L2 blocks become L2Block by changing the class of the blocks already built, instead of building new
+        # modules: L2Block adds a forward and no parameter, so the module and its parameters stay the same. The names
+        # in the state dict (checkpoints, optimizer groups), the initialization and the random generator do not
+        # change; new modules would draw an init of their own and shift every init after them, also with learned
+        # queries. And each block stays a module call, so count_macs still credits its MACs to vit_l2.
+        for layer in self.vit.encoder.layer[self.num_l1_blocks :]:
+            layer.__class__ = L2Block
+        if pretrained:
+            load_pretrained_dinov2(self.vit, size)
 
     @property
     def embed_dim(self) -> int:
@@ -148,7 +216,9 @@ class EoDTBackbone(nn.Module):
             x = layer(x)[0]  # a block returns a tuple, the tokens first
         return x
 
-    def forward_l2(self, tokens: Tensor, queries: Tensor) -> tuple[list[Tensor], Tensor]:
+    def forward_l2(
+        self, tokens: Tensor, queries: Tensor, query_pos: Tensor | None = None
+    ) -> tuple[list[Tensor], Tensor]:
         """Prepend the queries to the ViT tokens and run the L2 blocks with full attention.
 
         Inside L2 the sequence is ``[queries, CLS, registers, patches]``, as in EoMT.
@@ -156,6 +226,8 @@ class EoDTBackbone(nn.Module):
         Args:
             tokens: Output of :meth:`forward_l1`, shape ``[B, num_prefix_tokens + H * W, embed_dim]``.
             queries: Query tokens of shape ``[B, Q, embed_dim]``; ``Q`` may be 0.
+            query_pos: Position of the queries ``[B, Q, embed_dim]``, the same in every L2 block, which adds it to the
+                inputs of Q and K of the queries (:class:`L2Block`); ``None`` with ``learned`` queries.
 
         Returns:
             The query states after each L2 block (``num_l2_blocks`` tensors of shape
@@ -165,6 +237,6 @@ class EoDTBackbone(nn.Module):
         x = torch.cat((queries, tokens), dim=1)
         query_states = []
         for layer in self.vit.encoder.layer[self.num_l1_blocks :]:
-            x = layer(x)[0]
+            x = layer(x, query_pos=query_pos)[0]
             query_states.append(x[:, :num_queries])
         return query_states, x[:, num_queries:]

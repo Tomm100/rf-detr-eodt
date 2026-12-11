@@ -166,9 +166,10 @@ def sine_embedding(run: Run) -> tuple[Callable[..., Any], tuple[Any, ...]]:
 
 
 def eodt_queries(run: Run) -> tuple[Callable[..., Any], tuple[Any, ...]]:
-    """L1, first stage, reference boxes and query embedding of EoDT ``selection``, without L2 and the head."""
+    """L1, first stage, query embedding and reference boxes of EoDT ``selection``, without L2 and the head."""
     model, resolution = _model(EODT_SELECTION, run.device)
-    return lambda image: model._queries(image)[:3], (_image(resolution, run.device),)
+    # tokens after L1, query tokens, query_pos and reference boxes
+    return lambda image: model._queries(image)[:4], (_image(resolution, run.device),)
 
 
 def eodt_selection(run: Run) -> tuple[Callable[..., Any], tuple[Any, ...]]:

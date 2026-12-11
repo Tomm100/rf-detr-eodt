@@ -6,7 +6,9 @@
 The old EoDT is built on the old backbone (``tests/eodt/timm_reference.py``) with the pretrained DINOv2 and random
 queries and heads, and saved in the layout of RF-DETR's ``BestModelCallback`` (``last_ema.pth``): the weights in
 ``model``, again in ``state_dict`` with the ``model.`` prefix and in the EMA of ``RFDETREMACallback`` with the
-``module.model.`` prefix, no optimizer state.
+``module.model.`` prefix, no optimizer state. Both models run the current code of ``EoDT``, with ``query_pos`` in every
+L2 block (D1): the test checks the conversion of the ViT. A ``selection`` checkpoint trained before D1 computes
+something else with this code, and is evaluated at commit ad16dd91.
 
 Covers:
 - The converted checkpoint loads strictly into the new EoDT and gives the outputs of the old one within fp32 tolerance:

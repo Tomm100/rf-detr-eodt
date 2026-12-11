@@ -296,10 +296,11 @@ def test_zero_delta_box_is_reference() -> None:
 
 
 def test_l2_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """L2 gets the raw L1 tokens and, as queries, query_feat plus the encoding of the reference.
+    """L2 gets the raw L1 tokens, query_feat as queries and, apart, the encoding of the reference.
 
     The final norm of the ViT is on the selection branch only. The encoding is ``ref_point_head`` on the sine
-    embedding of the reference with D / 2 frequencies per coordinate, as RF-DETR's decoder computes ``query_pos``.
+    embedding of the reference with D / 2 frequencies per coordinate, as RF-DETR's decoder computes ``query_pos``;
+    every L2 block adds it to the inputs of Q and K of the queries (D1 of the audit of 07/12/2026).
     """
     model = _build().eval()
     _randomize_first_stage_boxes(model)
@@ -307,9 +308,9 @@ def test_l2_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
     forward_l2 = model.backbone.forward_l2
 
-    def record(tokens: Tensor, queries: Tensor) -> tuple[list[Tensor], Tensor]:
-        calls.append((tokens, queries))
-        return forward_l2(tokens, queries)
+    def record(tokens: Tensor, queries: Tensor, query_pos: Tensor | None = None) -> tuple[list[Tensor], Tensor]:
+        calls.append((tokens, queries, query_pos))
+        return forward_l2(tokens, queries, query_pos)
 
     monkeypatch.setattr(model.backbone, "forward_l2", record)
     x = _images()
@@ -319,11 +320,12 @@ def test_l2_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
         l1_tokens = model.backbone.forward_l1(x)
         reference = _reference(out["enc_outputs"]["pred_boxes"], model.refpoint_embed.weight[None])
         sine = gen_sineembed_for_position(reference, model.backbone.embed_dim // 2)
-        expected_queries = model.query_feat.weight[None] + model.ref_point_head(sine)
+        expected_query_pos = model.ref_point_head(sine)
 
-    ((tokens, queries),) = calls
+    ((tokens, queries, query_pos),) = calls
     assert torch.equal(tokens, l1_tokens)
-    torch.testing.assert_close(queries, expected_queries)
+    assert torch.equal(queries, model.query_feat.weight[None].expand(2, -1, -1))
+    torch.testing.assert_close(query_pos, expected_query_pos)
 
 
 def test_query_mode_has_no_default() -> None:

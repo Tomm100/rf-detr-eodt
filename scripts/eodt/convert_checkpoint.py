@@ -9,6 +9,9 @@ baselines, and loads their weights only after this conversion. It converts the w
 not changed and the destination must not exist. From the code folder, on the login node::
 
     python scripts/eodt/convert_checkpoint.py <run>/last_ema.pth <run>/last_ema_rfdetr_vit.pth
+
+The runs with ``selection`` queries are evaluated at commit ad16dd91: from D1 the L2 blocks add ``query_pos`` in a
+different way, so a converted ``selection`` checkpoint loads but computes something else (``learned`` is not affected).
 """
 
 from __future__ import annotations

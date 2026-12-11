@@ -39,8 +39,10 @@ class EoDT(nn.Module):
       ``sigmoid(MLP(query))``.
     - ``"selection"`` (as RF-DETR): :class:`QuerySelection` selects the top-Q patches after L1 and predicts their
       boxes b0, detached; a learned offset per query (``refpoint_embed``, zero at first) moves b0 to the reference.
-      Each query is a learned content plus an encoding of its reference (``ref_point_head``), and in every L2 block
-      the head predicts a delta with respect to the reference.
+      Each query token is a learned content (``query_feat``); the encoding of its reference (``ref_point_head``),
+      ``query_pos``, is computed once and added in every L2 block to the inputs of Q and K of the queries, as in
+      RF-DETR's decoder (D1 of the audit of 07/12/2026). In every L2 block the head predicts a delta with respect to
+      the reference.
 
     After every L2 block the query states go through the pretrained final norm of the ViT (``backbone.norm``) and then
     through one head shared by all blocks: a ``Linear`` for the classes and a 3-layer MLP for the box.
@@ -116,8 +118,8 @@ class EoDT(nn.Module):
             are not bounded, as in RF-DETR.
         """
         x = samples.tensors if isinstance(samples, NestedTensor) else samples
-        tokens, queries, reference, enc_outputs = self._queries(x)
-        query_states, _ = self.backbone.forward_l2(tokens, queries)
+        tokens, queries, query_pos, reference, enc_outputs = self._queries(x)
+        query_states, _ = self.backbone.forward_l2(tokens, queries, query_pos)
 
         hs = torch.stack([self.backbone.norm(state) for state in query_states])  # [L2, B, Q, D]
         outputs_class, outputs_coord = self._predict(hs, reference)
@@ -148,32 +150,36 @@ class EoDT(nn.Module):
             ``pred_boxes`` ``[B, Q, 4]`` (cxcywh) and ``pred_logits`` ``[B, Q, num_classes]``, in this order as in
             ``LWDETR.forward_export``: the same values as :meth:`forward`, without the outputs used only by the loss.
         """
-        tokens, queries, reference, _ = self._queries(x)
-        query_states, _ = self.backbone.forward_l2(tokens, queries)
+        tokens, queries, query_pos, reference, _ = self._queries(x)
+        query_states, _ = self.backbone.forward_l2(tokens, queries, query_pos)
         outputs_class, outputs_coord = self._predict(self.backbone.norm(query_states[-1]), reference)
         return outputs_coord, outputs_class
 
-    def _queries(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor | None, dict[str, Tensor] | None]:
+    def _queries(
+        self, x: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None, dict[str, Tensor] | None]:
         """Run L1 and build the queries.
 
         Args:
             x: Normalized images of shape ``[B, 3, resolution, resolution]``.
 
         Returns:
-            The ViT tokens after L1, the queries ``[B, Q, D]``, and, with ``selection`` only, the reference boxes
-            ``[B, Q, 4]`` and the first-stage outputs for ``enc_outputs`` (``None`` with ``learned``).
+            The ViT tokens after L1, the query tokens ``[B, Q, D]`` (``query_feat``), and, with ``selection`` only,
+            the position of the queries ``query_pos`` ``[B, Q, D]``, the reference boxes ``[B, Q, 4]`` and the
+            first-stage outputs for ``enc_outputs`` (``None`` with ``learned``).
         """
         tokens = self.backbone.forward_l1(x)
+        queries = self.query_feat.weight[None].expand(x.shape[0], -1, -1)
         if self.query_mode == "learned":
-            return tokens, self.query_feat.weight[None].expand(x.shape[0], -1, -1), None, None
+            return tokens, queries, None, None, None
         # the final norm only on this branch, as RF-DETR normalizes the features it exports; L2 gets the raw tokens
         patches = self.backbone.norm(tokens[:, self.backbone.num_prefix_tokens :])
         boxes_b0, enc_logits, enc_boxes = self.selection(patches, self.backbone.grid_size)
         reference = reparam_boxes(self.refpoint_embed.weight[None], boxes_b0)  # [B, Q, 4]
-        # as ref_point_head in RF-DETR's decoder: D / 2 frequencies per coordinate, 2D features
+        # as ref_point_head in RF-DETR's decoder: D / 2 frequencies per coordinate, 2D features. Computed once and
+        # added in every L2 block to the inputs of Q and K of the queries, never to the query token itself (D1)
         query_pos = self.ref_point_head(gen_sineembed_for_position(reference, self.backbone.embed_dim // 2))
-        queries = self.query_feat.weight[None] + query_pos
-        return tokens, queries, reference, {"pred_logits": enc_logits, "pred_boxes": enc_boxes}
+        return tokens, queries, query_pos, reference, {"pred_logits": enc_logits, "pred_boxes": enc_boxes}
 
     def _predict(self, hs: Tensor, reference: Tensor | None) -> tuple[Tensor, Tensor]:
         """Apply the shared head to normalized query states ``[..., Q, D]``: class logits and cxcywh boxes.

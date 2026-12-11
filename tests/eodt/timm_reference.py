@@ -5,13 +5,16 @@
 
 It is the code of ``EoDTBackbone`` up to commit 563efa0a, with the same interface as the current backbone, so that
 ``EoDT`` can be built on it: the old checkpoints were trained with it, and the tests compare it with RF-DETR's class
-(features, conversion of the checkpoints).
+(features, conversion of the checkpoints). ``forward_l2`` also takes ``query_pos``, as the current backbone after D1:
+the same computation as ``L2Block`` on the fused ``qkv`` of timm, so that the conversion is checked with the current
+code of ``EoDT``.
 """
 
 from __future__ import annotations
 
 import timm
 import torch
+import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
 
@@ -72,12 +75,32 @@ class TimmEoDTBackbone(nn.Module):
             x = block(x)
         return x
 
-    def forward_l2(self, tokens: Tensor, queries: Tensor) -> tuple[list[Tensor], Tensor]:
+    def forward_l2(
+        self, tokens: Tensor, queries: Tensor, query_pos: Tensor | None = None
+    ) -> tuple[list[Tensor], Tensor]:
         """Prepend the queries to the ViT tokens and run the L2 blocks with full attention."""
         num_queries = queries.shape[1]
         x = torch.cat((queries, tokens), dim=1)
         query_states = []
         for block in self.vit.blocks[self.num_l1_blocks :]:
-            x = block(x)
+            x = block(x) if query_pos is None else _block_with_query_pos(block, x, query_pos)
             query_states.append(x[:, :num_queries])
         return query_states, x[:, num_queries:]
+
+
+def _block_with_query_pos(block: nn.Module, x: Tensor, query_pos: Tensor) -> Tensor:
+    """A block of timm with ``query_pos`` on the inputs of Q and K of the query tokens, as ``L2Block`` (D1)."""
+    batch_size, num_tokens, dim = x.shape
+    attention = block.attn
+    normed = block.norm1(x)
+    with_pos = torch.cat((normed[:, : query_pos.shape[1]] + query_pos, normed[:, query_pos.shape[1] :]), dim=1)
+
+    def qkv(t: Tensor) -> Tensor:
+        shape = (batch_size, num_tokens, 3, attention.num_heads, attention.head_dim)
+        return attention.qkv(t).reshape(shape).permute(2, 0, 3, 1, 4)
+
+    query, key, _ = qkv(with_pos).unbind(0)
+    value = qkv(normed)[2]
+    context = F.scaled_dot_product_attention(query, key, value)
+    x = x + block.ls1(attention.proj(context.transpose(1, 2).reshape(batch_size, num_tokens, dim)))
+    return x + block.ls2(block.mlp(block.norm2(x)))

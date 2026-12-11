@@ -14,6 +14,11 @@ The weights are the same, with other names and two differences of layout:
 
 ``mask_token`` of DINOv2's masked image modeling, which timm does not have and the detector does not use, is zero, its
 value in the DINOv2 checkpoint.
+
+A converted ``selection`` checkpoint gives the outputs of its training only with the code of EoDT up to commit
+ad16dd91. From D1 (``query_pos`` added in every L2 block to the inputs of Q and K of the queries, not once to the query
+token) it loads strictly but computes something else: the old ``selection`` runs are evaluated at commit ad16dd91.
+``learned`` has no ``query_pos`` and is not affected.
 """
 
 from __future__ import annotations

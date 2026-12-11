@@ -14,7 +14,7 @@ Covers:
   is captured, and Inductor does not run on Windows (the benchmark compiles with Inductor on the A100).
 - Every attention of the ViT goes through ``F.scaled_dot_product_attention`` with the conditions of the flash kernel:
   no mask, not causal, no dropout, query, key and value in bf16 under autocast, head dimension 64, last dimension
-  contiguous; the L2 blocks see the queries.
+  contiguous; in the L2 blocks query, key and value all have the queries, also with ``query_pos`` on Q and K (D1).
 - On a GPU with PyTorch's flash attention (sm >= 80) the forward runs with only the flash kernel allowed. Skipped on
   the PC (GTX 1650, sm75, which has no flash kernel).
 """
@@ -124,7 +124,7 @@ def test_attention_meets_flash_conditions(query_mode: str, monkeypatch: pytest.M
     ) -> Tensor:
         calls.append(
             {
-                "tokens": query.shape[-2],
+                "tokens": {query.shape[-2], key.shape[-2], value.shape[-2]},
                 "head_dim": query.shape[-1],
                 "dtypes": {query.dtype, key.dtype, value.dtype},
                 "last_stride": {query.stride(-1), key.stride(-1), value.stride(-1)},
@@ -142,7 +142,8 @@ def test_attention_meets_flash_conditions(query_mode: str, monkeypatch: pytest.M
     with torch.autocast("cpu", dtype=torch.bfloat16):
         model(_images())
 
-    assert [call["tokens"] for call in calls] == [vit_tokens] * 9 + [NUM_QUERIES + vit_tokens] * NUM_L2_BLOCKS
+    expected_tokens = [{vit_tokens}] * 9 + [{NUM_QUERIES + vit_tokens}] * NUM_L2_BLOCKS
+    assert [call["tokens"] for call in calls] == expected_tokens
     for i, call in enumerate(calls):
         assert call["dtypes"] == {torch.bfloat16}, i
         assert call["head_dim"] == 64 and call["last_stride"] == {1}, i
