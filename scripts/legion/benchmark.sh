@@ -21,19 +21,27 @@
 # by the whole university. The job asks for one GPU and its share of the node, 16 logical CPUs (8 physical cores,
 # exclusive to the job with cons_tres, CR_CORE_MEMORY and ConstrainCores) and 64 GB, without --exclusive and without
 # --account. num_workers stays 7 as on Leonardo, so that the main process that times has free cores. Other jobs on the
-# other GPUs share memory bandwidth and PCIe: the measures can be noisier than on Leonardo's reserved node, and the
-# test of step 13 (two jobs, mean latencies within 2%) measures it.
+# other GPUs share memory bandwidth and PCIe: the measures are noisier than on Leonardo's reserved node, and here a
+# difference of latency below 8% is not a result (§6): between jobs 2188888 and 2226082 models with the same code moved
+# by up to ~8%, and so did some ratios between models of the same job. Small effects (L2, number of queries) are read
+# on the A100.
 #
-# Time limit: 4 hours, provisional, the same as scripts/leonardo/benchmark.sh (rough estimate: ~3-3.5 minutes per run,
-# ~2.5-3 hours for the 48 runs). When a full benchmark with the new protocol gives the real times, lower it on the
-# job waiting in the queue, since a shorter limit enters the queue earlier (the partition allows 1 day):
+# With experiment YAML files as arguments it measures only those models, each with h200.yaml and then h200_fp16.yaml,
+# and no published checkpoint. The latency map of EoDT: one factor at a time (L2, number of queries, resolution at patch
+# 16, the same 1296 tokens at patch 14 and 20, the input of the 2XL) on ViT-B and ViT-L, selection and learned, with the
+# 576 px models that it starts from and the 2XL of Table 7; 53 models, 106 runs:
 #
-#   scontrol update JobId=<job id> TimeLimit=<hh:mm:ss>
+#   sbatch scripts/legion/benchmark.sh configs/baseline/rfdetr_table7_2xl.yaml \
+#       configs/eodt/eodt_vitb_{576_l2-3,576_l2-2,576_l2-4,576_l2-6}_{selection,learned}.yaml \
+#       configs/eodt/eodt_vitb_576_l2-3_{q100,q200,q250}_{selection,learned}.yaml \
+#       configs/eodt/eodt_vitb_{512,640,704,504p14,720p20,880p20}_l2-3_{selection,learned}.yaml \
+#       configs/eodt/eodt_vitl_{576_l2-4,576_l2-2,576_l2-3,576_l2-6}_{selection,learned}.yaml \
+#       configs/eodt/eodt_vitl_576_l2-4_{q100,q200,q250}_{selection,learned}.yaml \
+#       configs/eodt/eodt_vitl_{512,640,704,504p14,720p20,880p20}_l2-4_{selection,learned}.yaml
 #
-# With experiment YAML files as arguments it measures only those models with h200.yaml, and nothing else (no published
-# checkpoints, no fp16): for instance the latency map of EoDT with the 2XL. Pass a short time limit on the command line:
-#
-#   sbatch --time=02:00:00 scripts/legion/benchmark.sh configs/baseline/rfdetr_table7_2xl.yaml configs/eodt/eodt_vitl_880p20_l2-4_selection.yaml
+# Time limit: 4 hours (the partition allows 1 day). The full job took ~1.5 minutes per run (job 2226082), so ~1.2 hours
+# for its 48 runs and ~2.7 hours for the 106 of the map. For a short list pass a shorter limit, which enters the queue
+# earlier: sbatch --time=<hh:mm:ss> ...
 #
 # The records go to ~/runs/benchmark/<job id>/<model>.json; the test of step 13 compares two jobs:
 #
@@ -92,7 +100,7 @@ measure() {
 }
 if [ $# -gt 0 ]; then
     for yaml in "$@"; do
-        "${RUN[@]}" $PROTOCOL --model "$yaml" --output "$OUT/$(basename "$yaml" .yaml).json"
+        measure "$(basename "$yaml" .yaml)" --model "$yaml"
     done
     echo "records in $OUT"
     exit 0

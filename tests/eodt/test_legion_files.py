@@ -5,9 +5,10 @@
 
 The jobs run only on Legion; on the PC these tests check that:
 - ``benchmark.sh`` asks for one H200 of the shared node with its share of cores and memory (no --exclusive, no
-  --account), with a provisional time limit of 4 hours, prints GPU, CUDA libraries and gcc, and measures the same models of
+  --account), with a time limit of 4 hours, prints GPU, CUDA libraries and gcc, and measures the same models of
   ``scripts/leonardo/benchmark.sh`` with ``h200.yaml`` and, right after each, with ``h200_fp16.yaml``; given YAML files
-  as arguments, it measures only those, with ``h200.yaml``;
+  as arguments, it measures only those, in the same two precisions; the command of the latency map in its header lists
+  every YAML file of the map;
 - ``env.sh`` loads gcc from the module of the cluster and activates the conda environment in the home without the
   initialization of the shell, with the caches of the offline jobs;
 - ``prepare_offline.sh`` puts in the cache the same DINOv2 weights as Leonardo's (its Python code runs here for ViT-S,
@@ -17,6 +18,7 @@ The jobs run only on Legion; on the PC these tests check that:
   with it.
 """
 
+import itertools
 import os
 import re
 import subprocess
@@ -25,6 +27,7 @@ from pathlib import Path
 
 from rfdetr.models.eodt import load_configs
 
+from tests.eodt.test_benchmark import LATENCY_ONLY_EODT
 from tests.eodt.test_leonardo_files import benchmark_lists, list_branch, measure_function, measures
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,14 +44,13 @@ def _read(name: str) -> str:
 
 
 def test_benchmark_job_resources() -> None:
-    """One H200 of the shared node with 16 logical CPUs (8 physical cores), 64 GB and a provisional limit of 4 hours."""
+    """One H200 of the shared node with 16 logical CPUs (8 physical cores), 64 GB and a limit of 4 hours."""
     script = _read("benchmark.sh")
 
     assert "#SBATCH --partition=gpu_h200\n" in script
     for option in ("--nodes=1", "--ntasks=1", "--gres=gpu:1", "--cpus-per-task=16", "--mem=64G"):
         assert f"#SBATCH {option}\n" in script, option
-    # provisional, as Leonardo's full job: lowered with scontrol update once the A100 job gives the real times
-    assert "#SBATCH --time=04:00:00\n" in script and "scontrol update JobId=" in script
+    assert "#SBATCH --time=04:00:00\n" in script  # enough for the latency map, 106 runs of ~1.5 minutes
     assert "#SBATCH --exclusive" not in script and "#SBATCH --account" not in script
     assert "#SBATCH --output=/home/tcentonze/runs/slurm/%x-%j.out\n" in script
     assert 'RUN=(srun --cpus-per-task="$SLURM_CPUS_PER_TASK" python scripts/eodt/benchmark.py run)' in script
@@ -79,21 +81,49 @@ def test_benchmark_job_models() -> None:
 
 
 def test_benchmark_job_with_a_list() -> None:
-    """Given YAML files, benchmark.sh checks that they exist before using the GPU and measures only those with h200.yaml.
+    """Given YAML files, benchmark.sh checks that they exist before using the GPU and measures only those.
 
-    No published checkpoints and no fp16; the usage example passes a short time limit and its YAML files exist.
+    Each with h200.yaml and then h200_fp16.yaml, through the same ``measure`` as the full job; no published checkpoints.
     """
     script = _read("benchmark.sh")
     body = list_branch(script)
-    usage = re.findall(r"^#   sbatch --time=\S+ scripts/legion/benchmark.sh (\S.*)$", script, flags=re.M)
 
     assert script.index('[ -f "$yaml" ] || {') < script.index("nvidia-smi") < script.index("if [ $# -gt 0 ]")
-    assert script.index("if [ $# -gt 0 ]") < script.index("for yaml in $MODELS $UNTRAINED")
-    assert 'for yaml in "$@"; do' in body and body.rstrip().endswith("exit 0")
-    assert '"${RUN[@]}" $PROTOCOL --model "$yaml"' in body
-    assert "FP16" not in body and "--published" not in body
-    assert len(usage) == 1
-    for path in usage[0].split():
+    assert script.index("measure() {") < script.index("if [ $# -gt 0 ]") < script.index("for yaml in $MODELS $UNTRAINED")
+    assert [line.strip() for line in body.splitlines()] == [
+        'for yaml in "$@"; do',
+        'measure "$(basename "$yaml" .yaml)" --model "$yaml"',
+        "done",
+        'echo "records in $OUT"',
+        "exit 0",
+    ]
+
+
+def _expand_braces(pattern: str) -> list[str]:
+    """The words that bash makes of a pattern with braces that are not nested, such as ``a_{1,2}_{b,c}``."""
+    parts = [part.split(",") for part in re.split(r"[{}]", pattern)]  # outside the braces there is no comma
+    return ["".join(choice) for choice in itertools.product(*parts)]
+
+
+def test_latency_map_command() -> None:
+    """The command in the header measures the latency map: 53 models, each once.
+
+    The 48 YAML files of the map (one factor at a time on ViT-B and ViT-L, selection and learned), the 576 px models
+    that they are compared with, and the 2XL of Table 7.
+    """
+    commands = re.findall(
+        r"^#   sbatch scripts/legion/benchmark.sh (\S(?:.*\\\n#)*.*)$", _read("benchmark.sh"), flags=re.M
+    )
+    assert len(commands) == 1
+    paths = [path for word in re.sub(r"\\\n#", "", commands[0]).split() for path in _expand_braces(word)]
+    references = {base for base, _ in LATENCY_ONLY_EODT.values()}
+
+    assert len(LATENCY_ONLY_EODT) == 48 and len(references) == 4
+    assert len(paths) == len(set(paths)) == 53
+    assert set(paths) == {"configs/baseline/rfdetr_table7_2xl.yaml"} | {
+        f"configs/eodt/{name}.yaml" for name in {*LATENCY_ONLY_EODT, *references}
+    }
+    for path in paths:
         load_configs(ROOT / path)
 
 
