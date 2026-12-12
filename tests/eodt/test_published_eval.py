@@ -43,6 +43,7 @@ from rfdetr.models.weights import load_pretrain_weights
 from rfdetr.training.coco_map import OnePassCocoMeanAveragePrecision
 from rfdetr.training.module_data import RFDETRDataModule
 from tests.eodt.test_phase1_yaml import RUNS_OF_PHASE_1
+from tests.eodt.test_phase2_yaml import RUNS_OF_PHASE_2
 
 ROOT = Path(__file__).resolve().parents[2]
 EVAL_DIR = ROOT / "configs" / "eval"
@@ -75,6 +76,19 @@ PHASE_1_GROUPS = {
         "eodt_vitb_576_l2-3_learned_lrcd1_audit",
     ],
     "runs_phase1_groupdetr": ["baseline_medium_win_gd13_lrcd1", "rfdetr_medium_gd1"],
+}
+# the six runs of phase 2 (EODT_SPEC.md §9.2), by backbone
+PHASE_2_GROUPS = {
+    "runs_phase2_vitb": [
+        "baseline_vitb_576_2xldec_lrcd1_ep18",
+        "eodt_vitb_576_l2-3_selection_lrcd1_audit_ep18",
+        "eodt_vitb_576_l2-4_selection_lrcd1_audit",
+    ],
+    "runs_phase2_vitl": [
+        "baseline_vitl_576_2xldec_lrcd1_ep18",
+        "eodt_vitl_576_l2-4_selection_lrcd1_audit_ep18",
+        "eodt_vitl_576_l2-6_selection_lrcd1_audit",
+    ],
 }
 needs_coco_mini = pytest.mark.skipif(not COCO_MINI.exists(), reason=f"{COCO_MINI} not found")
 
@@ -120,7 +134,9 @@ def test_local_yaml() -> None:
     load_eval_config(LOCAL_YAML)
 
 
-@pytest.mark.parametrize(("group", "expected"), [*RUN_GROUPS.items(), *PHASE_1_GROUPS.items()])
+@pytest.mark.parametrize(
+    ("group", "expected"), [*RUN_GROUPS.items(), *PHASE_1_GROUPS.items(), *PHASE_2_GROUPS.items()]
+)
 def test_yamls_of_the_runs(group: str, expected: list[str]) -> None:
     """Each run from the last_ema.pth in the output_dir of its own YAML, in bf16 with maxDets 100.
 
@@ -141,7 +157,7 @@ def test_yamls_of_the_runs(group: str, expected: list[str]) -> None:
 
 
 def test_every_run_is_evaluated_once() -> None:
-    """The jobs cover the 9 main runs and the 9 runs of phase 1, each run in one file.
+    """The jobs cover the 9 main runs, the 9 of phase 1 and the 6 of phase 2, each run in one file.
 
     baseline_medium_win_lrcd1 is already in rfdetr_medium_val2017.yaml (job 65532184).
     """
@@ -150,6 +166,8 @@ def test_every_run_is_evaluated_once() -> None:
 
     assert len(main) == len(set(main)) == 9 and "baseline_medium_win_lrcd1" not in main
     assert sorted(phase_1) == sorted(Path(name).stem for name in RUNS_OF_PHASE_1) and len(phase_1) == 9
+    phase_2 = [name for group in PHASE_2_GROUPS.values() for name in group]
+    assert phase_2 == [Path(name).stem for name in RUNS_OF_PHASE_2] and len(phase_2) == 6
 
 
 def test_yaml_of_medium_gd13() -> None:

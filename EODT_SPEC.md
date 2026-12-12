@@ -405,6 +405,25 @@ Nove run con il codice dopo le quattro correzioni dell'audit (§0, "Allineamento
 - **Da ViT-B a ViT-L** (6 → 3) cambiano il backbone e L2 (3 → 4).
 - **Run 5, `out_feature_indexes` [3, 6, 9, 12] e 2 finestre:** sono i valori della 2XL, che è già su DINOv2-B, quindi non c'è niente da scalare (su ViT-L diventano [6, 12, 18, 24]). Restano globali i blocchi 3, 6 e 9 (base 0), 3 su 12 come nella Medium.
 
+### 9.2 Run della fase 2 (epoch e L2)
+
+Sei run, dalla chiamata con Niccolò del 03/12/2026 (punti 16, 27 e 38). **Regola: ogni run cambia un solo valore rispetto alla sua run di riferimento**, così la differenza si attribuisce solo a quello. Lo YAML è quello del riferimento con quel valore, più `output_dir` e `run` nuovi; `tests/eodt/test_phase2_yaml.py` confronta i file interi e fallisce se cambia altro. Tutto il resto è come nella fase 1 (§9.1): 576 px, patch 16, lrcd1, bf16, 4 GPU con batch 4, seed 0 (**un solo seed per run**).
+
+| # | YAML (`configs/`) | Riferimento (12 epoch) | Unica modifica | Cosa isola |
+|---|---|---|---|---|
+| 1 | `baseline/baseline_vitb_576_2xldec_lrcd1_ep18.yaml` | `baseline_vitb_576_2xldec_lrcd1` (fase 1, run 5) | 18 epoch | Training più lungo sulla baseline B |
+| 2 | `eodt/eodt_vitb_576_l2-3_selection_lrcd1_audit_ep18.yaml` | `eodt_vitb_576_l2-3_selection_lrcd1_audit` (fase 1, run 6) | 18 epoch | Training più lungo su EoDT-B |
+| 3 | `eodt/eodt_vitb_576_l2-4_selection_lrcd1_audit.yaml` | `eodt_vitb_576_l2-3_selection_lrcd1_audit` (fase 1, run 6) | L2 = 4 (da 3) | Un blocco in più con le query su EoDT-B |
+| 4 | `baseline/baseline_vitl_576_2xldec_lrcd1_ep18.yaml` | `baseline_vitl_576_2xldec_lrcd1` (già addestrata, §6) | 18 epoch | Training più lungo sulla baseline L |
+| 5 | `eodt/eodt_vitl_576_l2-4_selection_lrcd1_audit_ep18.yaml` | `eodt_vitl_576_l2-4_selection_lrcd1_audit` (fase 1, run 3) | 18 epoch | Training più lungo su EoDT-L |
+| 6 | `eodt/eodt_vitl_576_l2-6_selection_lrcd1_audit.yaml` | `eodt_vitl_576_l2-4_selection_lrcd1_audit` (fase 1, run 3) | L2 = 6 (da 4) | Due blocchi in più con le query su EoDT-L |
+
+- **Domanda delle 18 epoch:** se EoDT guadagna più della baseline (2 contro 1, 5 contro 4), una parte del divario è convergenza.
+- **Cosa segue da 18 epoch:** il coseno del learning rate si allunga su 18 epoch, quindi la run **non** è quella da 12 con 6 epoch in più. Alla fine dell'epoch 12 il learning rate è ancora al 28% del massimo, mentre nella run da 12 è a zero: si confrontano solo i valori finali. Il warm-up resta di un'epoch, con gli stessi step (7.393), cioè 1/18 del training invece di 1/12. EMA, seed, ordine dei dati e learning rate massimi non cambiano.
+- **Cosa segue da un L2 diverso:** (1) c'è un'uscita supervisionata per ogni blocco L2 (§3.5), tutte con lo stesso peso, quindi le uscite con la loss passano da 3 a 4 (run 3) e da 4 a 6 (run 6), più il primo stadio. Cambia quindi il peso relativo di ogni uscita e del primo stadio sul totale. La loss totale più alta non allunga i passi, almeno a inizio training: il clipping riporta comunque la norma del gradiente a 0,1 (al primo step è 13,6 con L2 = 3 e 27,3 con L2 = 4); (2) la query selection legge i patch dopo un blocco precedente, perché L1 = blocchi totali − L2: dopo il blocco 8 invece del 9 (run 3), dopo il 18 invece del 20 (run 6). Parametri, inizializzazione e learning rate di ogni blocco **non** cambiano, perché il decadimento dipende dalla posizione del blocco nel ViT e non da L2 (verificato sui gruppi dell'optimizer).
+- **Riferimento della run 4:** `baseline_vitl_576_2xldec_lrcd1` (job 64480279) è stata addestrata con il commit 030ad0f9. Da allora il training delle baseline non è cambiato: con il codice vecchio e quello attuale sono identici bit per bit inizializzazione, gruppi dell'optimizer, batch di training e loss, e sulla Medium anche i gradienti e i pesi dopo uno step.
+- **Valutazione ufficiale:** `configs/eval/runs_phase2_vitb.yaml` (run 1-3) e `configs/eval/runs_phase2_vitl.yaml` (run 4-6).
+
 ## 10. Fuori dalla specifica (per ora)
 
 Export, segmentazione, keypoint, modelli Plus (pacchetto `rfdetr_plus` e relativi checkpoint), FP8, NAS, Objects365.

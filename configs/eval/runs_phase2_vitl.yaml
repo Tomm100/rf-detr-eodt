@@ -1,0 +1,36 @@
+# Evaluation without training on COCO val2017 of runs 4, 5 and 6 of phase 2 (EODT_SPEC.md §9.2), on ViT-L at 576 px:
+# the baseline with the decoder of the 2XL and EoDT-L selection with 18 epochs, and EoDT-L selection with L2 = 6. Their
+# references, with 12 epochs and L2 = 4, are in runs_vitl.yaml (the baseline) and runs_phase1_vitl.yaml (EoDT-L).
+# Each from the last_ema.pth of its run: the EMA weights evaluated after the last epoch, so "ours" must give again the
+# val/mAP_50_95 of the last epoch in the run's metrics.csv. Same code and protocols as rfdetr_medium_val2017.yaml
+# (commit 6b9341c9): our validation and RF-DETR's CocoEvaluator on the annotation file. last_ema.pth is written when
+# the training ends: a run still in progress is recorded as an error and the others are evaluated, so the job can run
+# before all of them end, and again after. On Leonardo:
+#
+#   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_phase2_vitl.yaml
+#
+# Read by rfdetr.models.eodt.published_eval.load_eval_config: every key is required, an unknown one is an
+# error.
+
+# evaluation settings of our runs, the same in every run YAML (checked by tests/eodt/test_published_eval.py)
+run_yaml: configs/baseline/baseline_medium_win_lrcd1.yaml
+dataset_dir: /leonardo_scratch/fast/IscrC_EoDT/coco
+devices: 1  # debug queue, one A100
+num_workers: 7  # as in the runs: one core of the 8 left to the main process
+official_max_dets: [100]  # 500 changed nothing in job 65532184
+models:
+  - name: baseline_vitl_576_2xldec_lrcd1_ep18
+    published: null
+    experiment_yaml: configs/baseline/baseline_vitl_576_2xldec_lrcd1_ep18.yaml
+    checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/baseline_vitl_576_2xldec_lrcd1_ep18/last_ema.pth
+    precisions: [bf16]  # as in the run
+  - name: eodt_vitl_576_l2-4_selection_lrcd1_audit_ep18
+    published: null
+    experiment_yaml: configs/eodt/eodt_vitl_576_l2-4_selection_lrcd1_audit_ep18.yaml
+    checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/eodt_vitl_576_l2-4_selection_lrcd1_audit_ep18/last_ema.pth
+    precisions: [bf16]  # as in the run
+  - name: eodt_vitl_576_l2-6_selection_lrcd1_audit
+    published: null
+    experiment_yaml: configs/eodt/eodt_vitl_576_l2-6_selection_lrcd1_audit.yaml
+    checkpoint: /leonardo_work/IscrC_EoDT/tcentonz/runs/eodt_vitl_576_l2-6_selection_lrcd1_audit/last_ema.pth
+    precisions: [bf16]  # as in the run
