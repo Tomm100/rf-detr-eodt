@@ -77,7 +77,7 @@ PHASE_1_GROUPS = {
     ],
     "runs_phase1_groupdetr": ["baseline_medium_win_gd13_lrcd1", "rfdetr_medium_gd1"],
 }
-# the six runs of phase 2 (EODT_SPEC.md §9.2), by backbone
+# the ten runs of phase 2 (EODT_SPEC.md §9.2), by backbone; the inputs and the second seed of EoDT-B apart
 PHASE_2_GROUPS = {
     "runs_phase2_vitb": [
         "baseline_vitb_576_2xldec_lrcd1_ep18",
@@ -88,6 +88,12 @@ PHASE_2_GROUPS = {
         "baseline_vitl_576_2xldec_lrcd1_ep18",
         "eodt_vitl_576_l2-4_selection_lrcd1_audit_ep18",
         "eodt_vitl_576_l2-6_selection_lrcd1_audit",
+    ],
+    "runs_phase2_vitb_input_seed": [
+        "eodt_vitb_504p14_l2-3_selection_lrcd1_audit",
+        "eodt_vitb_720p20_l2-3_selection_lrcd1_audit",
+        "eodt_vitb_880p20_l2-3_selection_lrcd1_audit",
+        "eodt_vitb_576_l2-3_selection_lrcd1_audit_seed1",
     ],
 }
 needs_coco_mini = pytest.mark.skipif(not COCO_MINI.exists(), reason=f"{COCO_MINI} not found")
@@ -157,7 +163,7 @@ def test_yamls_of_the_runs(group: str, expected: list[str]) -> None:
 
 
 def test_every_run_is_evaluated_once() -> None:
-    """The jobs cover the 9 main runs, the 9 of phase 1 and the 6 of phase 2, each run in one file.
+    """The jobs cover the 9 main runs, the 9 of phase 1 and the 10 of phase 2, each run in one file.
 
     baseline_medium_win_lrcd1 is already in rfdetr_medium_val2017.yaml (job 65532184).
     """
@@ -167,7 +173,7 @@ def test_every_run_is_evaluated_once() -> None:
     assert len(main) == len(set(main)) == 9 and "baseline_medium_win_lrcd1" not in main
     assert sorted(phase_1) == sorted(Path(name).stem for name in RUNS_OF_PHASE_1) and len(phase_1) == 9
     phase_2 = [name for group in PHASE_2_GROUPS.values() for name in group]
-    assert phase_2 == [Path(name).stem for name in RUNS_OF_PHASE_2] and len(phase_2) == 6
+    assert phase_2 == [Path(name).stem for name in RUNS_OF_PHASE_2] and len(phase_2) == 10
 
 
 def test_yaml_of_medium_gd13() -> None:

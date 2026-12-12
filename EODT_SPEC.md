@@ -405,9 +405,9 @@ Nove run con il codice dopo le quattro correzioni dell'audit (§0, "Allineamento
 - **Da ViT-B a ViT-L** (6 → 3) cambiano il backbone e L2 (3 → 4).
 - **Run 5, `out_feature_indexes` [3, 6, 9, 12] e 2 finestre:** sono i valori della 2XL, che è già su DINOv2-B, quindi non c'è niente da scalare (su ViT-L diventano [6, 12, 18, 24]). Restano globali i blocchi 3, 6 e 9 (base 0), 3 su 12 come nella Medium.
 
-### 9.2 Run della fase 2 (epoch e L2)
+### 9.2 Run della fase 2 (epoch, L2, input e seed)
 
-Sei run, dalla chiamata con Niccolò del 03/12/2026 (punti 16, 27 e 38). **Regola: ogni run cambia un solo valore rispetto alla sua run di riferimento**, così la differenza si attribuisce solo a quello. Lo YAML è quello del riferimento con quel valore, più `output_dir` e `run` nuovi; `tests/eodt/test_phase2_yaml.py` confronta i file interi e fallisce se cambia altro. Tutto il resto è come nella fase 1 (§9.1): 576 px, patch 16, lrcd1, bf16, 4 GPU con batch 4, seed 0 (**un solo seed per run**).
+Dieci run. Le run 1-9 vengono dalla chiamata con Niccolò del 03/12/2026 (punti 16, 27, 37 e 38), la 10 serve a stimare il rumore. **Regola: ogni run cambia una sola cosa rispetto alla sua run di riferimento**, così la differenza si attribuisce solo a quella (risoluzione e patch contano come un fattore solo, l'input). Lo YAML è quello del riferimento con quella modifica, più `output_dir` e `run` nuovi; `tests/eodt/test_phase2_yaml.py` confronta i file interi e fallisce se cambia altro. Tutto il resto è come nella fase 1 (§9.1): 576 px, patch 16, lrcd1, bf16, 4 GPU con batch 4, seed 0 tranne la run 10.
 
 | # | YAML (`configs/`) | Riferimento (12 epoch) | Unica modifica | Cosa isola |
 |---|---|---|---|---|
@@ -417,12 +417,23 @@ Sei run, dalla chiamata con Niccolò del 03/12/2026 (punti 16, 27 e 38). **Regol
 | 4 | `baseline/baseline_vitl_576_2xldec_lrcd1_ep18.yaml` | `baseline_vitl_576_2xldec_lrcd1` (già addestrata, §6) | 18 epoch | Training più lungo sulla baseline L |
 | 5 | `eodt/eodt_vitl_576_l2-4_selection_lrcd1_audit_ep18.yaml` | `eodt_vitl_576_l2-4_selection_lrcd1_audit` (fase 1, run 3) | 18 epoch | Training più lungo su EoDT-L |
 | 6 | `eodt/eodt_vitl_576_l2-6_selection_lrcd1_audit.yaml` | `eodt_vitl_576_l2-4_selection_lrcd1_audit` (fase 1, run 3) | L2 = 6 (da 4) | Due blocchi in più con le query su EoDT-L |
+| 7 | `eodt/eodt_vitb_504p14_l2-3_selection_lrcd1_audit.yaml` | `eodt_vitb_576_l2-3_selection_lrcd1_audit` (fase 1, run 6) | Input 504 px, patch 14 | Meno pixel per token, a parità di token (1.296) |
+| 8 | `eodt/eodt_vitb_720p20_l2-3_selection_lrcd1_audit.yaml` | `eodt_vitb_576_l2-3_selection_lrcd1_audit` (fase 1, run 6) | Input 720 px, patch 20 | Più pixel per token, a parità di token (1.296) |
+| 9 | `eodt/eodt_vitb_880p20_l2-3_selection_lrcd1_audit.yaml` | `eodt_vitb_576_l2-3_selection_lrcd1_audit` (fase 1, run 6) | Input 880 px, patch 20 | L'input della 2XL: più pixel e più token (1.936) |
+| 10 | `eodt/eodt_vitb_576_l2-3_selection_lrcd1_audit_seed1.yaml` | `eodt_vitb_576_l2-3_selection_lrcd1_audit` (fase 1, run 6) | `seed: 1` | Il rumore da seed |
 
 - **Domanda delle 18 epoch:** se EoDT guadagna più della baseline (2 contro 1, 5 contro 4), una parte del divario è convergenza.
 - **Cosa segue da 18 epoch:** il coseno del learning rate si allunga su 18 epoch, quindi la run **non** è quella da 12 con 6 epoch in più. Alla fine dell'epoch 12 il learning rate è ancora al 28% del massimo, mentre nella run da 12 è a zero: si confrontano solo i valori finali. Il warm-up resta di un'epoch, con gli stessi step (7.393), cioè 1/18 del training invece di 1/12. EMA, seed, ordine dei dati e learning rate massimi non cambiano.
 - **Cosa segue da un L2 diverso:** (1) c'è un'uscita supervisionata per ogni blocco L2 (§3.5), tutte con lo stesso peso, quindi le uscite con la loss passano da 3 a 4 (run 3) e da 4 a 6 (run 6), più il primo stadio. Cambia quindi il peso relativo di ogni uscita e del primo stadio sul totale. La loss totale più alta non allunga i passi, almeno a inizio training: il clipping riporta comunque la norma del gradiente a 0,1 (al primo step è 13,6 con L2 = 3 e 27,3 con L2 = 4); (2) la query selection legge i patch dopo un blocco precedente, perché L1 = blocchi totali − L2: dopo il blocco 8 invece del 9 (run 3), dopo il 18 invece del 20 (run 6). Parametri, inizializzazione e learning rate di ogni blocco **non** cambiano, perché il decadimento dipende dalla posizione del blocco nel ViT e non da L2 (verificato sui gruppi dell'optimizer).
+- **Cosa segue da un altro input (run 7-9):**
+  - Token dei patch: 1.296 come il riferimento a 504/14 e 720/20, 1.936 a 880/20. Con Q = 300 la query selection sceglie quindi il 23% dei patch, ma solo il 15% a 880/20.
+  - Pesi di DINOv2: a patch 14 il patch embedding è quello originale, a 16 (riferimento) e a 20 è ricampionato. Il positional embedding è interpolato sulla griglia 36×36 come nel riferimento, su 44×44 a 880/20; `positional_encoding_size` si calcola da solo e non è scritto nello YAML.
+  - Le immagini di COCO arrivano a 640 px di lato: a 720 e 880 px vengono ingrandite, quindi ci sono più pixel ma non più dettaglio.
+  - Non cambiano: learning rate di ogni blocco, pesi delle loss, warm-up, EMA, numero di step, ordine delle immagini, ritagli e box.
+- **Limite del confronto per le run 7-9 (accettato il 13/12/2026):** query, teste, `enc_output` e `ref_point_head` partono da un'altra estrazione casuale rispetto al riferimento. Il seed e la regola di inizializzazione sono gli stessi, ma il backbone estrae prima i suoi pesi casuali (poi sostituiti da DINOv2), in quantità che dipende dalla patch e dalla griglia. Le run restano confrontabili, ma la differenza contiene anche questa parte di rumore. Il ViT preaddestrato parte invece dagli stessi pesi, a parte il ricampionamento. Le run 1-6 non hanno questo limite: la loro inizializzazione è identica al riferimento.
+- **Run 10, il rumore da seed:** con `seed: 1` cambiano l'estrazione di query e teste, l'ordine delle immagini e le augmentation; tutto il resto è uguale. La sua distanza dal riferimento serve a leggere le differenze piccole di L2, input e 18 epoch. **Due seed danno solo un'idea grossolana del rumore:** è una sola differenza, un'altra coppia di seed potrebbe darne una molto più grande o più piccola, ed è misurata solo su EoDT-B a 12 epoch. Una differenza dello stesso ordine della run 10 non si presenta come risultato; una più grande è un indizio, non una prova.
 - **Riferimento della run 4:** `baseline_vitl_576_2xldec_lrcd1` (job 64480279) è stata addestrata con il commit 030ad0f9. Da allora il training delle baseline non è cambiato: con il codice vecchio e quello attuale sono identici bit per bit inizializzazione, gruppi dell'optimizer, batch di training e loss, e sulla Medium anche i gradienti e i pesi dopo uno step.
-- **Valutazione ufficiale:** `configs/eval/runs_phase2_vitb.yaml` (run 1-3) e `configs/eval/runs_phase2_vitl.yaml` (run 4-6).
+- **Valutazione ufficiale:** `configs/eval/runs_phase2_vitb.yaml` (run 1-3), `configs/eval/runs_phase2_vitl.yaml` (run 4-6) e `configs/eval/runs_phase2_vitb_input_seed.yaml` (run 7-10, ognuna alla sua risoluzione).
 
 ## 10. Fuori dalla specifica (per ora)
 

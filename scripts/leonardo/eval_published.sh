@@ -27,6 +27,7 @@
 #   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_phase1_groupdetr.yaml
 #   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_phase2_vitb.yaml
 #   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_phase2_vitl.yaml
+#   sbatch scripts/leonardo/eval_published.sh configs/eval/runs_phase2_vitb_input_seed.yaml
 #
 # The record goes to runs/eval_published/<job id>/<YAML name>.json, the tables to the SLURM output. A model that fails
 # is recorded with its error, the others are still evaluated, and the job ends with an error. The same holds for a run
@@ -38,8 +39,9 @@
 # Medium, first group only) ~4-5 min, runs_vitl_learned and runs_vitl_selection_fp32 (one ViT-L, bf16 and fp32) ~5-6
 # min (4.5 measured in job 66625356). The nine runs of phase 1 would take ~31 min in one job, so they are in four
 # files: runs_phase1_vits (2 ViT-S) ~7 min, runs_phase1_vitl (2 ViT-L) ~9 min, runs_phase1_vitb (3 ViT-B) ~11 min,
-# runs_phase1_groupdetr (2 Medium) ~8 min. The six of phase 2 are in two: runs_phase2_vitb (3 ViT-B) ~11 min,
-# runs_phase2_vitl (3 ViT-L) ~13 min. All within the 30 of the debug queue.
+# runs_phase1_groupdetr (2 Medium) ~8 min. The ten of phase 2 are in three: runs_phase2_vitb (3 ViT-B) ~11 min,
+# runs_phase2_vitl (3 ViT-L) ~13 min, runs_phase2_vitb_input_seed (4 ViT-B, one at 880 px) ~15 min. All within the 30
+# of the debug queue.
 set -eo pipefail
 if [ $# -ne 1 ]; then
     echo "usage: sbatch scripts/leonardo/eval_published.sh configs/eval/<file>.yaml" >&2
