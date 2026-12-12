@@ -16,7 +16,9 @@ The jobs run only on Leonardo; on the PC these tests check that:
   Face; timm's only for ``vit_latency.py``), and its Python code downloads them and then loads them without internet;
 - ``benchmark.sh`` (step 13) measures the 24 models of the latency benchmark (EoDT, the rings of the baseline, RF-DETR's
   published checkpoints and the models without trained weights) on a reserved node, with the first protocol or, given
-  PROTOCOL and the venv of the benchmark, with the compiler settings of Niccolò and two runs in fp16;
+  PROTOCOL and the venv of the benchmark, with the compiler settings of Niccolò and every model in fp16 too; given
+  YAML files as arguments, it measures only those, and the command of the latency map in its header lists every YAML
+  file of the map;
   ``prepare_offline.sh`` downloads the published checkpoints; ``env.sh`` keeps the modules and the venv of training by
   default; ``benchmark_debug.sh`` tries the new protocol in the debug queue or, given YAML files as arguments,
   measures only those;
@@ -26,6 +28,7 @@ The jobs run only on Leonardo; on the PC these tests check that:
 - the shell scripts have Unix line endings.
 """
 
+import itertools
 import os
 import re
 import subprocess
@@ -39,6 +42,7 @@ import yaml
 
 from rfdetr.models.eodt import load_configs
 from rfdetr.models.eodt.benchmark import PUBLISHED
+from tests.eodt.test_benchmark import LATENCY_ONLY_EODT
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIGS = ROOT / "configs"
@@ -261,6 +265,53 @@ def measures(script: str) -> list[str]:
     return re.findall(r"^    measure (.*)$", script, flags=re.M)
 
 
+def _expand_braces(pattern: str) -> list[str]:
+    """The words that bash makes of a pattern with braces that are not nested, such as ``a_{1,2}_{b,c}``."""
+    parts = [part.split(",") for part in re.split(r"[{}]", pattern)]  # outside the braces there is no comma
+    return ["".join(choice) for choice in itertools.product(*parts)]
+
+
+def latency_map_options(script: str) -> list[str]:
+    """Check the command of the latency map in the header of a benchmark job and return its sbatch options.
+
+    It measures 53 models, each once: the 48 YAML files of the map (one factor at a time on ViT-B and ViT-L, selection
+    and learned), the 576 px models that they are compared with, and the 2XL of Table 7.
+    """
+    commands = re.findall(
+        r"^#   sbatch (.*)scripts/\w+/benchmark\.sh (configs/(?:.*\\\n#)*.*)$", script, flags=re.M
+    )
+    assert len(commands) == 1
+    options, files = commands[0]
+    paths = [path for word in re.sub(r"\\\n#", "", files).split() for path in _expand_braces(word)]
+    references = {base for base, _ in LATENCY_ONLY_EODT.values()}
+
+    assert len(LATENCY_ONLY_EODT) == 48 and len(references) == 4
+    assert len(paths) == len(set(paths)) == 53
+    assert set(paths) == {"configs/baseline/rfdetr_table7_2xl.yaml"} | {
+        f"configs/eodt/{name}.yaml" for name in {*LATENCY_ONLY_EODT, *references}
+    }
+    for path in paths:
+        load_configs(ROOT / path)
+    return options.split()
+
+
+def check_list_branch(script: str) -> None:
+    """Given YAML files, a full benchmark job checks that they exist before using the GPU and measures only those.
+
+    Through the same ``measure`` as without arguments, and then it stops: no published checkpoints.
+    """
+    branch = script.index("if [ $# -gt 0 ]")
+    assert script.index('[ -f "$yaml" ] || {') < script.index("\nnvidia-smi") < branch
+    assert script.index("measure() {") < branch < script.index("for yaml in $MODELS")
+    assert [line.strip() for line in list_branch(script).splitlines()] == [
+        'for yaml in "$@"; do',
+        'measure "$(basename "$yaml" .yaml)" --model "$yaml"',
+        "done",
+        'echo "records in $OUT"',
+        "exit 0",
+    ]
+
+
 def _usage_exports(script: str) -> list[dict[str, str]]:
     """The variables of every ``sbatch --export=ALL,...`` in the usage comment of a script."""
     return [
@@ -324,6 +375,24 @@ def test_benchmark_job() -> None:
         assert (ROOT / path).exists()
     env = (ROOT / "scripts" / "leonardo" / "env.sh").read_text(encoding="utf-8")
     assert "export RF_HOME=$WORK_DIR/rfdetr_cache" in env
+
+
+def test_benchmark_job_with_a_list() -> None:
+    """Given YAML files, benchmark.sh measures only those, each with PROTOCOL and then, if given, with PROTOCOL_FP16."""
+    check_list_branch((ROOT / "scripts" / "leonardo" / "benchmark.sh").read_text(encoding="utf-8"))
+
+
+def test_latency_map_command() -> None:
+    """The command in the header measures the latency map with the current protocol in one job of the normal queue.
+
+    The same models as on Legion, with the environment of the full job and a limit of 5:45 hours for 106 runs.
+    """
+    script = (ROOT / "scripts" / "leonardo" / "benchmark.sh").read_text(encoding="utf-8")
+    time, exports = latency_map_options(script)
+
+    assert time == "--time=05:45:00"  # 65831105: 26 runs in 1:04 hours
+    full_job = _usage_exports(script)[0]
+    assert exports == "--export=ALL," + ",".join(f"{key}={value}" for key, value in full_job.items())
 
 
 def test_env_defaults_are_those_of_training() -> None:

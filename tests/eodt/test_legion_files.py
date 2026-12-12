@@ -18,7 +18,6 @@ The jobs run only on Legion; on the PC these tests check that:
   with it.
 """
 
-import itertools
 import os
 import re
 import subprocess
@@ -27,8 +26,13 @@ from pathlib import Path
 
 from rfdetr.models.eodt import load_configs
 
-from tests.eodt.test_benchmark import LATENCY_ONLY_EODT
-from tests.eodt.test_leonardo_files import benchmark_lists, list_branch, measure_function, measures
+from tests.eodt.test_leonardo_files import (
+    benchmark_lists,
+    check_list_branch,
+    latency_map_options,
+    measure_function,
+    measures,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGION = ROOT / "scripts" / "legion"
@@ -81,50 +85,13 @@ def test_benchmark_job_models() -> None:
 
 
 def test_benchmark_job_with_a_list() -> None:
-    """Given YAML files, benchmark.sh checks that they exist before using the GPU and measures only those.
-
-    Each with h200.yaml and then h200_fp16.yaml, through the same ``measure`` as the full job; no published checkpoints.
-    """
-    script = _read("benchmark.sh")
-    body = list_branch(script)
-
-    assert script.index('[ -f "$yaml" ] || {') < script.index("nvidia-smi") < script.index("if [ $# -gt 0 ]")
-    assert script.index("measure() {") < script.index("if [ $# -gt 0 ]") < script.index("for yaml in $MODELS $UNTRAINED")
-    assert [line.strip() for line in body.splitlines()] == [
-        'for yaml in "$@"; do',
-        'measure "$(basename "$yaml" .yaml)" --model "$yaml"',
-        "done",
-        'echo "records in $OUT"',
-        "exit 0",
-    ]
-
-
-def _expand_braces(pattern: str) -> list[str]:
-    """The words that bash makes of a pattern with braces that are not nested, such as ``a_{1,2}_{b,c}``."""
-    parts = [part.split(",") for part in re.split(r"[{}]", pattern)]  # outside the braces there is no comma
-    return ["".join(choice) for choice in itertools.product(*parts)]
+    """Given YAML files, benchmark.sh measures only those, each with h200.yaml and then h200_fp16.yaml."""
+    check_list_branch(_read("benchmark.sh"))
 
 
 def test_latency_map_command() -> None:
-    """The command in the header measures the latency map: 53 models, each once.
-
-    The 48 YAML files of the map (one factor at a time on ViT-B and ViT-L, selection and learned), the 576 px models
-    that they are compared with, and the 2XL of Table 7.
-    """
-    commands = re.findall(
-        r"^#   sbatch scripts/legion/benchmark.sh (\S(?:.*\\\n#)*.*)$", _read("benchmark.sh"), flags=re.M
-    )
-    assert len(commands) == 1
-    paths = [path for word in re.sub(r"\\\n#", "", commands[0]).split() for path in _expand_braces(word)]
-    references = {base for base, _ in LATENCY_ONLY_EODT.values()}
-
-    assert len(LATENCY_ONLY_EODT) == 48 and len(references) == 4
-    assert len(paths) == len(set(paths)) == 53
-    assert set(paths) == {"configs/baseline/rfdetr_table7_2xl.yaml"} | {
-        f"configs/eodt/{name}.yaml" for name in {*LATENCY_ONLY_EODT, *references}
-    }
-    for path in paths:
-        load_configs(ROOT / path)
+    """The command in the header measures the latency map, within the limit of the script."""
+    assert latency_map_options(_read("benchmark.sh")) == []
 
 
 def test_env() -> None:
