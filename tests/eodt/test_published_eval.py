@@ -42,6 +42,7 @@ from rfdetr.models.lwdetr import build_model_from_config
 from rfdetr.models.weights import load_pretrain_weights
 from rfdetr.training.coco_map import OnePassCocoMeanAveragePrecision
 from rfdetr.training.module_data import RFDETRDataModule
+from tests.eodt.test_phase1_yaml import RUNS_OF_PHASE_1
 
 ROOT = Path(__file__).resolve().parents[2]
 EVAL_DIR = ROOT / "configs" / "eval"
@@ -63,6 +64,17 @@ RUN_GROUPS = {
         "baseline_vitl_576_2xldec_lrcd1",
     ],
     "runs_upperbound": ["rfdetr_table7_2xl_upperbound", "rfdetr_table7_max_upperbound"],
+}
+# the nine runs of phase 1 (EODT_SPEC.md §9.1), by the runs that are compared
+PHASE_1_GROUPS = {
+    "runs_phase1_vits": ["eodt_vits_576_l2-3_selection_lrcd1_audit", "eodt_vits_576_l2-3_learned_lrcd1_audit"],
+    "runs_phase1_vitl": ["eodt_vitl_576_l2-4_selection_lrcd1_audit", "eodt_vitl_576_l2-4_learned_lrcd1_audit"],
+    "runs_phase1_vitb": [
+        "baseline_vitb_576_2xldec_lrcd1",
+        "eodt_vitb_576_l2-3_selection_lrcd1_audit",
+        "eodt_vitb_576_l2-3_learned_lrcd1_audit",
+    ],
+    "runs_phase1_groupdetr": ["baseline_medium_win_gd13_lrcd1", "rfdetr_medium_gd1"],
 }
 needs_coco_mini = pytest.mark.skipif(not COCO_MINI.exists(), reason=f"{COCO_MINI} not found")
 
@@ -108,28 +120,36 @@ def test_local_yaml() -> None:
     load_eval_config(LOCAL_YAML)
 
 
-def test_yamls_of_the_runs() -> None:
-    """The three jobs cover the 9 main runs, each from the last_ema.pth of its run, in bf16 with maxDets 100.
+@pytest.mark.parametrize(("group", "expected"), [*RUN_GROUPS.items(), *PHASE_1_GROUPS.items()])
+def test_yamls_of_the_runs(group: str, expected: list[str]) -> None:
+    """Each run from the last_ema.pth in the output_dir of its own YAML, in bf16 with maxDets 100.
 
-    baseline_medium_win_lrcd1 is already in rfdetr_medium_val2017.yaml (job 65532184). Data, workers and run_yaml are
-    those of that check.
+    Data, workers and run_yaml are those of rfdetr_medium_val2017.yaml, the check of the evaluation.
     """
     check = load_eval_config(LEONARDO_YAML)
-    names = []
-    for group, expected in RUN_GROUPS.items():
-        config = load_eval_config(EVAL_DIR / f"{group}.yaml")
+    config = load_eval_config(EVAL_DIR / f"{group}.yaml")
 
-        assert (config.run_yaml, config.dataset_dir) == (check.run_yaml, check.dataset_dir)
-        assert (config.devices, config.num_workers, config.official_max_dets) == (1, check.num_workers, [100])
-        assert [model.name for model in config.models] == expected, group
-        for model in config.models:
-            folder = "eodt" if model.name.startswith("eodt") else "baseline"
-            assert model.experiment_yaml == f"configs/{folder}/{model.name}.yaml"
-            output_dir = _content(ROOT / model.experiment_yaml)["model"]["train_config"]["init_args"]["output_dir"]
-            assert model.checkpoint == f"{output_dir}/last_ema.pth"
-            assert model.published is None and model.precisions == ["bf16"]
-        names += expected
-    assert len(names) == len(set(names)) == 9 and "baseline_medium_win_lrcd1" not in names
+    assert (config.run_yaml, config.dataset_dir) == (check.run_yaml, check.dataset_dir)
+    assert (config.devices, config.num_workers, config.official_max_dets) == (1, check.num_workers, [100])
+    assert [model.name for model in config.models] == expected
+    for model in config.models:
+        folder = "eodt" if model.name.startswith("eodt") else "baseline"
+        assert model.experiment_yaml == f"configs/{folder}/{model.name}.yaml"
+        output_dir = _content(ROOT / model.experiment_yaml)["model"]["train_config"]["init_args"]["output_dir"]
+        assert model.checkpoint == f"{output_dir}/last_ema.pth"
+        assert model.published is None and model.precisions == ["bf16"]
+
+
+def test_every_run_is_evaluated_once() -> None:
+    """The jobs cover the 9 main runs and the 9 runs of phase 1, each run in one file.
+
+    baseline_medium_win_lrcd1 is already in rfdetr_medium_val2017.yaml (job 65532184).
+    """
+    main = [name for group in RUN_GROUPS.values() for name in group]
+    phase_1 = [name for group in PHASE_1_GROUPS.values() for name in group]
+
+    assert len(main) == len(set(main)) == 9 and "baseline_medium_win_lrcd1" not in main
+    assert sorted(phase_1) == sorted(Path(name).stem for name in RUNS_OF_PHASE_1) and len(phase_1) == 9
 
 
 def test_yaml_of_medium_gd13() -> None:
@@ -484,12 +504,13 @@ def _trained_entry(name: str, checkpoint: Path) -> dict[str, Any]:
     [
         "eodt_vits_576_l2-3_selection_lrcd1",
         "eodt_vits_576_l2-3_learned_lrcd1",
+        "baseline_medium_win_gd13_lrcd1",
         pytest.param("rfdetr_table7_2xl_upperbound", marks=pytest.mark.gpu),  # slow on the CPU
         pytest.param("rfdetr_table7_max_upperbound", marks=pytest.mark.gpu),
     ],
 )
 def test_pipeline_of_a_run_without_trained_weights(tmp_path: Path, name: str) -> None:
-    """EoDT selection and learned and the upper bounds go through the whole evaluation of their job, on coco_mini.
+    """EoDT, the baseline with Group DETR and the upper bounds go through the evaluation of their job, on coco_mini.
 
     The checkpoint holds the weights of a model just built from the YAML, so loading is strict as on Leonardo; the
     metrics of an untrained model only have to be valid numbers. The input is the square of the model's resolution
